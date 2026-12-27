@@ -89,7 +89,7 @@ jobs:
 
   macos-builds:
     name: Build macOS Python Wheels & Node.js Addons (arm64 + x86_64)
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
