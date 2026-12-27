@@ -41,8 +41,8 @@ use crate::frame::{
 };
 use crate::heliacal::{heliacal_phenomena, HeliacalOptions, HeliacalResult};
 use crate::houses::{
-    calc_houses, calc_houses_in_moment, gauquelin_sectors, house_pos, houses_armc, GauquelinResult,
-    HouseOptions, HousesResult,
+    calc_houses, calc_houses_in_moment, gauquelin_sectors, house_pos, houses_armc,
+    houses_armc_with_context, GauquelinResult, HouseContext, HouseOptions, HousesResult,
 };
 use crate::lunar::{JD_INTERP_LILITH_SAFE_MAX, JD_INTERP_LILITH_SAFE_MIN};
 use crate::manifest::{sha256_hex, DataManifest};
@@ -1218,6 +1218,41 @@ impl Engine {
         }
     }
 
+    /// Evaluates astrological house cusps using the analytic Moshier backend directly (for `SEFLG_MOSEPH`).
+    pub(crate) fn houses_moshier(
+        &self,
+        input: TimeInput,
+        observer: Observer,
+        options: HouseOptions,
+    ) -> Result<HousesResult, EphemerisError> {
+        calc_houses(&self.moshier, &self.time_table, input, observer, options)
+    }
+
+    /// Evaluates diurnal/nocturnal chart sect from the Sun's true airless topocentric altitude
+    /// using the requested ephemeris backend (with Moshier fallback on `OutOfCoverage`, including
+    /// light-time-retarded solar lookup near kernel boundaries), matching `chart_sect`.
+    pub(crate) fn sun_is_day_for_sect(
+        &self,
+        input: TimeInput,
+        observer: Observer,
+        use_moshier: bool,
+    ) -> Result<bool, EphemerisError> {
+        if use_moshier {
+            let m = Moment::new(&self.moshier, &self.time_table, input, Some(observer))?;
+            return crate::houses::sun_is_day_in_moment(&m, observer);
+        }
+        let spk_res = Moment::new(self.spk(), &self.time_table, input, Some(observer))
+            .and_then(|m| crate::houses::sun_is_day_in_moment(&m, observer));
+        match spk_res {
+            Ok(v) => Ok(v),
+            Err(EphemerisError::OutOfCoverage { .. }) => {
+                let m = Moment::new(&self.moshier, &self.time_table, input, Some(observer))?;
+                crate::houses::sun_is_day_in_moment(&m, observer)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     /// Evaluates astrological house cusps and angles inside an existing [`Moment`] for `observer`,
     /// reusing precomputed sidereal time (`GAST`) and obliquity at zero `nut00a` overhead.
     pub fn houses_in_moment(
@@ -1230,30 +1265,29 @@ impl Engine {
     }
 
     /// Evaluates astrological house cusps and angles across `epochs` in parallel using the engine's
-    /// private Rayon pool (`R9.3`).
+    /// private Rayon pool (`R9.3`), matching scalar [`Engine::houses`] fallback semantics.
     pub fn houses_batch(
         &self,
         epochs: &[TimeInput],
         observer: Observer,
         options: HouseOptions,
     ) -> Result<Vec<HousesResult>, EphemerisError> {
-        let spk = self.spk();
         if epochs.len() <= 2 || cfg!(target_arch = "wasm32") {
             epochs
                 .iter()
-                .map(|&ep| calc_houses(spk, &self.time_table, ep, observer, options))
+                .map(|&ep| self.houses(ep, observer, options))
                 .collect()
         } else if let Ok(pool) = self.get_thread_pool() {
             pool.install(|| {
                 epochs
                     .par_iter()
-                    .map(|&ep| calc_houses(spk, &self.time_table, ep, observer, options))
+                    .map(|&ep| self.houses(ep, observer, options))
                     .collect()
             })
         } else {
             epochs
                 .iter()
-                .map(|&ep| calc_houses(spk, &self.time_table, ep, observer, options))
+                .map(|&ep| self.houses(ep, observer, options))
                 .collect()
         }
     }
@@ -1275,6 +1309,20 @@ impl Engine {
             sun_declination_deg,
             options,
         )
+    }
+
+    /// Evaluates astrological house cusps and angles directly from `armc_deg`, `latitude_deg`,
+    /// `obliquity_deg`, and full [`HouseContext`] (supporting Sunshine solar declination and
+    /// Whole Sign anchor/luminary longitudes for `'f'`, `'s'`, `'m'`).
+    pub fn houses_armc_with_context(
+        &self,
+        armc_deg: f64,
+        latitude_deg: f64,
+        obliquity_deg: f64,
+        ctx: HouseContext,
+        options: HouseOptions,
+    ) -> Result<HousesResult, EphemerisError> {
+        houses_armc_with_context(armc_deg, latitude_deg, obliquity_deg, ctx, options)
     }
 
     /// Evaluates the 36 Gauquelin sectors at `input` for `observer`.
@@ -2136,9 +2184,17 @@ impl Engine {
             _ => Some(observer),
         };
         let moment = self.at(input, obs_opt)?;
-        let houses_res = self.houses_in_moment(&moment, observer, house_options)?;
+        let houses_res = crate::houses::calc_houses_in_moment_with_body_opts(
+            &moment,
+            observer,
+            house_options,
+            Some(opts),
+        )?;
         let armc_deg = houses_res.angles.armc_deg;
-        let eps_deg = moment.center().frame.true_eps_rad.to_degrees();
+        let eps_deg = match house_options.nutation {
+            NutationMode::True => moment.center().frame.true_eps_rad.to_degrees(),
+            NutationMode::Mean => moment.center().frame.eps0_rad.to_degrees(),
+        };
         let calc_aya_deg = match opts.zodiac {
             Zodiac::Sidereal(m) => self.ayanamsa(input, m, opts.nutation)?.effective_deg,
             Zodiac::Tropical => 0.0,
@@ -2151,12 +2207,15 @@ impl Engine {
             Zodiac::Tropical => 0.0,
         };
         let eff_sys = houses_res.effective_house_system;
+        let inverted_savard = eff_sys == HouseSystem::SavardA
+            && !crate::houses::is_cusp_ring_monotonic(&houses_res.cusps_deg);
         let is_3d_mundane = matches!(
             eff_sys,
             HouseSystem::Placidus
                 | HouseSystem::PolichPage
                 | HouseSystem::Regiomontanus
                 | HouseSystem::Campanus
+                | HouseSystem::SavardA
                 | HouseSystem::Azimuthal
                 | HouseSystem::Meridian
                 | HouseSystem::Morinus
@@ -2171,7 +2230,22 @@ impl Engine {
             let placement = map_zodiac_placement(c.lon_deg);
             let trop_lon_deg = (c.lon_deg + calc_aya_deg).rem_euclid(360.0);
             let house_lon_deg = (trop_lon_deg - house_aya_deg).rem_euclid(360.0);
-            let h_num = crate::houses::house_of_lon(house_lon_deg, &houses_res.cusps_deg, 1.0e-9);
+            let h_num = if inverted_savard {
+                house_pos(
+                    armc_deg,
+                    observer.latitude_deg,
+                    eps_deg,
+                    HouseSystem::SavardA,
+                    trop_lon_deg,
+                    0.0,
+                )
+                .map(|h| (h.floor() as u8).clamp(1, 12))
+                .unwrap_or_else(|_| {
+                    crate::houses::house_of_lon(house_lon_deg, &houses_res.cusps_deg, 1.0e-9)
+                })
+            } else {
+                crate::houses::house_of_lon(house_lon_deg, &houses_res.cusps_deg, 1.0e-9)
+            };
             let h_pos_3d = if is_3d_mundane {
                 house_pos(
                     armc_deg,
@@ -2210,7 +2284,24 @@ impl Engine {
         let aspects = crate::aspects::calc_aspects(&samples, &defs, orb_scale);
         let lunar_phase = self.lunar_phase_summary(input)?;
         let sect = self.chart_sect(input, observer)?;
-        let lots = self.calc_lots(input, observer, house_options)?;
+        let lot_body_opts = CalcOptions {
+            origin: opts.origin,
+            plane: Plane::Ecliptic,
+            equinox: opts.equinox,
+            nutation: opts.nutation,
+            aberration: opts.aberration,
+            zodiac: house_options.zodiac,
+            include_speed: false,
+        };
+        let lots = crate::almanac::calc_lots_in_moment(
+            self,
+            &moment,
+            observer,
+            &houses_res,
+            sect.is_day_chart,
+            house_options,
+            lot_body_opts,
+        )?;
 
         Ok(ChartSnapshot {
             jd_ut1: moment.center().ut1.jd_f64(),

@@ -38,7 +38,7 @@ console.log("[1/4] Loaded JsEngine from data/ with SHA-256 verification");
 
 const caps = JSON.parse(engine.capabilitiesJson());
 assert.equal(caps.ayanamsa_models.length, 12);
-assert.equal(caps.house_systems.length, 23);
+assert.equal(caps.house_systems.length, 27);
 assert.equal(typeof caps.ephemeris_source, "string");
 assert.equal(typeof caps.ephemeris_version, "string");
 

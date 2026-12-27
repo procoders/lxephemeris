@@ -31,7 +31,7 @@ lxephemeris-cli calc --jd 2460676.5 --bodies Sun,Moon,Mercury,Venus,Mars,Jupiter
 lxephemeris-cli calc --jd 2460676.5 --bodies Sun,Moon,Mars --zodiac sidereal --ayanamsa lahiri --json
 ```
 
-### 2. `houses` — 23 Astrological House Systems & Chart Angles
+### 2. `houses` — 27 Astrological House Systems & Chart Angles
 Compute 12 house cusps and 8 angles (`ASC`, `MC`, `DSC`, `IC`, `Vertex`, `Equatorial ASC`, `Co-ASC`, `Polar ASC`) with explicit polar safety:
 
 ```bash

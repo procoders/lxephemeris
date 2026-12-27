@@ -13,7 +13,9 @@ use crate::engine::Engine;
 use crate::error::EphemerisError;
 use crate::events::body_display_name;
 use crate::heliacal::HeliacalOptions;
-use crate::houses::HouseOptions;
+use crate::houses::{
+    asc1, lot_of_fortune_lon, whole_signs_from, HouseContext, HouseOptions,
+};
 use crate::time::{julday, revjul, CalendarDate, CalendarKind, TimeInput};
 use crate::types::{
     AbMode, AyanamsaModel, BodyId, CalcOptions, Equinox, HouseSystem, HypotheticalId, LunarPointId,
@@ -814,6 +816,134 @@ impl SweAdapter {
         Ok(self.engine.star_info(star)?.vmag)
     }
 
+    /// Applies Swiss Ephemeris polar meridian inversion for effective system `SavardA` (`'J'`),
+    /// flipping MC (`ascmc[1]`), IC (`cusps[3]`), and MC (`cusps[9]`) by 180° when the raw
+    /// Ascendant inverts inside the polar circle, without altering any fallback system.
+    fn apply_savard_polar_orientation(
+        effective_system: HouseSystem,
+        armc_deg: f64,
+        lat_deg: f64,
+        eps_deg: f64,
+        cusps: &mut [f64; 12],
+        ascmc: &mut [f64; 8],
+    ) {
+        if effective_system != HouseSystem::SavardA || lat_deg.abs() < 90.0 - eps_deg {
+            return;
+        }
+        let eps_rad = eps_deg.to_radians();
+        let mc_trop = asc1(armc_deg, 0.0, eps_rad);
+        let raw_asc = asc1(armc_deg + 90.0, lat_deg, eps_rad);
+        if (raw_asc - mc_trop).rem_euclid(360.0) >= 180.0 {
+            ascmc[1] = (ascmc[1] + 180.0).rem_euclid(360.0);
+            cusps[3] = (cusps[3] + 180.0).rem_euclid(360.0);
+            cusps[9] = (cusps[9] + 180.0).rem_euclid(360.0);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_swe_house_postprocessing(
+        &self,
+        t_in: TimeInput,
+        jd_ut: f64,
+        obs: Observer,
+        effective_system: HouseSystem,
+        flags: u32,
+        nutation: NutationMode,
+        use_moshier: bool,
+        cusps: &mut [f64; 12],
+        ascmc: &mut [f64; 8],
+    ) -> Result<(), EphemerisError> {
+        // 1. Polar meridian orientation for effective system Savard-A ('J')
+        if effective_system == HouseSystem::SavardA && obs.latitude_deg.abs() > 60.0 {
+            let nut_flag = if (flags & SEFLG_NONUT) != 0 {
+                SEFLG_NONUT
+            } else {
+                0
+            };
+            let (ecl_nut, _) = self.calc_time_input_inner(t_in, jd_ut, SE_ECL_NUT, nut_flag)?;
+            let eps_deg = if (flags & SEFLG_NONUT) != 0 {
+                ecl_nut[1]
+            } else {
+                ecl_nut[0]
+            };
+            Self::apply_savard_polar_orientation(
+                effective_system,
+                ascmc[2],
+                obs.latitude_deg,
+                eps_deg,
+                cusps,
+                ascmc,
+            );
+        }
+
+        // 2. Star-anchored sidereal adjustment (TrueCitra / TrueRevati / TruePushya)
+        if (flags & SEFLG_SIDEREAL) != 0 && Self::swe_star_anchor(self.sid_mode).is_some() {
+            let base = self.engine.ayanamsa(t_in, self.sid_mode, nutation)?;
+            let swe_val = self.swe_ayanamsa_val(t_in, flags)?;
+            let delta =
+                (swe_val.effective_deg - base.effective_deg + 180.0).rem_euclid(360.0) - 180.0;
+            for idx in [0usize, 1, 3, 4, 5, 6, 7] {
+                if let Some(a) = ascmc.get_mut(idx) {
+                    *a = (*a - delta).rem_euclid(360.0);
+                }
+            }
+            if effective_system == HouseSystem::WholeSign {
+                *cusps = whole_signs_from(ascmc[0]);
+            } else if !effective_system.is_whole_sign_family() {
+                for c in cusps.iter_mut() {
+                    *c = (*c - delta).rem_euclid(360.0);
+                }
+            }
+        }
+
+        // 3. Recompute anchor-based whole-sign houses ('f', 's', 'm') with exact caller flags
+        // (honoring SEFLG_MOSEPH, SEFLG_TOPOCTR, SEFLG_NOABERR, SEFLG_TRUEPOS, SEFLG_NOGDEFL,
+        // SEFLG_SIDEREAL, SEFLG_NONUT, SEFLG_J2000, and matching topocentric chart sect for Fortune).
+        if effective_system.requires_body_positions() {
+            let mut body_flags = flags
+                & (SEFLG_SIDEREAL
+                    | SEFLG_NONUT
+                    | SEFLG_MOSEPH
+                    | SEFLG_SWIEPH
+                    | SEFLG_JPLEPH
+                    | SEFLG_NOABERR
+                    | SEFLG_NOGDEFL
+                    | SEFLG_TRUEPOS
+                    | SEFLG_TOPOCTR
+                    | SEFLG_J2000);
+            if (body_flags & (SEFLG_MOSEPH | SEFLG_SWIEPH | SEFLG_JPLEPH)) == 0 {
+                body_flags |= if use_moshier {
+                    SEFLG_MOSEPH
+                } else {
+                    SEFLG_SWIEPH
+                };
+            }
+            match effective_system {
+                HouseSystem::WholeSignFromSun => {
+                    let (sun_xx, _) =
+                        self.calc_with_time_input(t_in, jd_ut, true, SE_SUN, body_flags)?;
+                    *cusps = whole_signs_from(sun_xx[0]);
+                }
+                HouseSystem::WholeSignFromMoon => {
+                    let (moon_xx, _) =
+                        self.calc_with_time_input(t_in, jd_ut, true, SE_MOON, body_flags)?;
+                    *cusps = whole_signs_from(moon_xx[0]);
+                }
+                HouseSystem::WholeSignFromFortune => {
+                    let (sun_xx, _) =
+                        self.calc_with_time_input(t_in, jd_ut, true, SE_SUN, body_flags)?;
+                    let (moon_xx, _) =
+                        self.calc_with_time_input(t_in, jd_ut, true, SE_MOON, body_flags)?;
+                    let by_day = self.engine.sun_is_day_for_sect(t_in, obs, use_moshier)?;
+                    let fortune = lot_of_fortune_lon(ascmc[0], sun_xx[0], moon_xx[0], by_day);
+                    *cusps = whole_signs_from(fortune);
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     /// Evaluates house cusps (`[f64; 12]`) and angles (`[f64; 8]`) at `jd_ut` (`UT1`), matching
     /// `swe.houses_ex(jd_ut, lat, lon, hsys, flags)`.
     pub fn houses_ex(
@@ -846,7 +976,12 @@ impl SweAdapter {
             include_speed: false,
         };
         let t_in = TimeInput::from_ut1_jd(jd_ut);
-        let res = self.engine.houses(t_in, obs, opts)?;
+        let use_moshier = (flags & SEFLG_MOSEPH != 0) || self.engine.is_moshier_mode();
+        let res = if use_moshier {
+            self.engine.houses_moshier(t_in, obs, opts)?
+        } else {
+            self.engine.houses(t_in, obs, opts)?
+        };
         let mut cusps = res.cusps_deg;
         let mut ascmc = [
             res.angles.asc_deg,
@@ -858,27 +993,17 @@ impl SweAdapter {
             res.angles.co_asc_munkasey_deg,
             res.angles.polar_asc_deg,
         ];
-        if (flags & SEFLG_SIDEREAL) != 0 && Self::swe_star_anchor(self.sid_mode).is_some() {
-            let base = self.engine.ayanamsa(t_in, self.sid_mode, nutation)?;
-            let swe_val = self.swe_ayanamsa_val(t_in, flags)?;
-            let delta =
-                (swe_val.effective_deg - base.effective_deg + 180.0).rem_euclid(360.0) - 180.0;
-            for idx in [0usize, 1, 3, 4, 5, 6, 7] {
-                if let Some(a) = ascmc.get_mut(idx) {
-                    *a = (*a - delta).rem_euclid(360.0);
-                }
-            }
-            if system == HouseSystem::WholeSign {
-                let sign_base = (ascmc[0] / 30.0).floor() * 30.0;
-                for (i, c) in cusps.iter_mut().enumerate() {
-                    *c = (sign_base + (i as f64) * 30.0).rem_euclid(360.0);
-                }
-            } else if system != HouseSystem::WholeSignAries {
-                for c in &mut cusps {
-                    *c = (*c - delta).rem_euclid(360.0);
-                }
-            }
-        }
+        self.apply_swe_house_postprocessing(
+            t_in,
+            jd_ut,
+            obs,
+            res.effective_house_system,
+            flags,
+            nutation,
+            use_moshier,
+            &mut cusps,
+            &mut ascmc,
+        )?;
         if (flags & SEFLG_RADIANS) != 0 {
             for c in &mut cusps {
                 *c = c.to_radians();
@@ -923,7 +1048,12 @@ impl SweAdapter {
             include_speed: true,
         };
         let t_in = TimeInput::from_ut1_jd(jd_ut);
-        let res = self.engine.houses(t_in, obs, opts)?;
+        let use_moshier = (flags & SEFLG_MOSEPH != 0) || self.engine.is_moshier_mode();
+        let res = if use_moshier {
+            self.engine.houses_moshier(t_in, obs, opts)?
+        } else {
+            self.engine.houses(t_in, obs, opts)?
+        };
         let mut cusps = res.cusps_deg;
         let mut ascmc = [
             res.angles.asc_deg,
@@ -935,27 +1065,17 @@ impl SweAdapter {
             res.angles.co_asc_munkasey_deg,
             res.angles.polar_asc_deg,
         ];
-        if (flags & SEFLG_SIDEREAL) != 0 && Self::swe_star_anchor(self.sid_mode).is_some() {
-            let base = self.engine.ayanamsa(t_in, self.sid_mode, nutation)?;
-            let swe_val = self.swe_ayanamsa_val(t_in, flags)?;
-            let delta =
-                (swe_val.effective_deg - base.effective_deg + 180.0).rem_euclid(360.0) - 180.0;
-            for idx in [0usize, 1, 3, 4, 5, 6, 7] {
-                if let Some(a) = ascmc.get_mut(idx) {
-                    *a = (*a - delta).rem_euclid(360.0);
-                }
-            }
-            if system == HouseSystem::WholeSign {
-                let sign_base = (ascmc[0] / 30.0).floor() * 30.0;
-                for (i, c) in cusps.iter_mut().enumerate() {
-                    *c = (sign_base + (i as f64) * 30.0).rem_euclid(360.0);
-                }
-            } else if system != HouseSystem::WholeSignAries {
-                for c in &mut cusps {
-                    *c = (*c - delta).rem_euclid(360.0);
-                }
-            }
-        }
+        self.apply_swe_house_postprocessing(
+            t_in,
+            jd_ut,
+            obs,
+            res.effective_house_system,
+            flags,
+            nutation,
+            use_moshier,
+            &mut cusps,
+            &mut ascmc,
+        )?;
         let mut cusp_speed = res.cusp_speeds_deg_day;
         let ascmc_speed = [
             res.angle_speeds.asc_deg,
@@ -1015,12 +1135,35 @@ impl SweAdapter {
         hsys: char,
         sun_decl_deg: Option<f64>,
     ) -> Result<([f64; 12], [f64; 8]), EphemerisError> {
+        self.houses_armc_with_context(
+            armc_deg,
+            lat_deg,
+            eps_deg,
+            hsys,
+            sun_decl_deg,
+            HouseContext::default(),
+        )
+    }
+
+    /// Evaluates house cusps (`[f64; 12]`) and angles (`[f64; 8]`) from `armc_deg`, `lat_deg`,
+    /// `eps_deg`, optional `sun_decl_deg`, and full [`HouseContext`] (supporting Sunshine solar
+    /// declination and `'f'`, `'s'`, `'m'` anchor/luminary longitudes in progressed and composite charts).
+    pub fn houses_armc_with_context(
+        &self,
+        armc_deg: f64,
+        lat_deg: f64,
+        eps_deg: f64,
+        hsys: char,
+        sun_decl_deg: Option<f64>,
+        mut ctx: HouseContext,
+    ) -> Result<([f64; 12], [f64; 8]), EphemerisError> {
         let hsys = if hsys == 'E' { 'A' } else { hsys };
         let req_sys = HouseSystem::from_code(hsys)?;
-        let (system, decl_deg) = if let Some(d) = sun_decl_deg {
-            (req_sys, d)
+        let effective_decl = sun_decl_deg.or(ctx.sun_declination_deg);
+        let (system, resolved_decl) = if let Some(d) = effective_decl {
+            (req_sys, Some(d))
         } else if req_sys == HouseSystem::SunshineTreindl {
-            (HouseSystem::Porphyry, 0.0)
+            (HouseSystem::Porphyry, Some(0.0))
         } else if req_sys == HouseSystem::SunshineMakransky {
             match self.polar_policy {
                 PolarPolicy::Strict => {
@@ -1030,12 +1173,13 @@ impl SweAdapter {
                         reason: "Sunshine house systems ('I', 'i') require solar declination (use houses_ex with JD_UT or pass ascmc9 to houses_armc)".to_owned(),
                     });
                 }
-                PolarPolicy::FallbackToWholeSign => (HouseSystem::WholeSign, 0.0),
-                PolarPolicy::FallbackToPorphyry => (HouseSystem::Porphyry, 0.0),
+                PolarPolicy::FallbackToWholeSign => (HouseSystem::WholeSign, Some(0.0)),
+                PolarPolicy::FallbackToPorphyry => (HouseSystem::Porphyry, Some(0.0)),
             }
         } else {
-            (req_sys, 0.0)
+            (req_sys, None)
         };
+        ctx.sun_declination_deg = resolved_decl;
         let opts = HouseOptions {
             system,
             polar_policy: self.polar_policy,
@@ -1045,8 +1189,9 @@ impl SweAdapter {
         };
         let res = self
             .engine
-            .houses_armc(armc_deg, lat_deg, eps_deg, decl_deg, opts)?;
-        let ascmc = [
+            .houses_armc_with_context(armc_deg, lat_deg, eps_deg, ctx, opts)?;
+        let mut cusps = res.cusps_deg;
+        let mut ascmc = [
             res.angles.asc_deg,
             res.angles.mc_deg,
             res.angles.armc_deg,
@@ -1056,7 +1201,15 @@ impl SweAdapter {
             res.angles.co_asc_munkasey_deg,
             res.angles.polar_asc_deg,
         ];
-        Ok((res.cusps_deg, ascmc))
+        Self::apply_savard_polar_orientation(
+            res.effective_house_system,
+            armc_deg,
+            lat_deg,
+            eps_deg,
+            &mut cusps,
+            &mut ascmc,
+        );
+        Ok((cusps, ascmc))
     }
 
     /// Evaluates the configured sidereal ayanamsa at `jd_ut` (`UT1`) with `flags`, returning `(retflag, ayanamsa_deg)`
@@ -1844,6 +1997,10 @@ impl SweAdapter {
             'U' => "Krusinski-Pisa-Goelzer",
             'Y' => "APC houses",
             'G' => "Gauquelin sectors",
+            'J' => "Savard-A",
+            'f' => "Whole Sign (from the Lot of Fortune)",
+            's' => "Whole Sign (from the Sun)",
+            'm' => "Whole Sign (from the Moon)",
             _ => "Unknown",
         }
     }

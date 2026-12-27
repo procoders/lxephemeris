@@ -477,7 +477,7 @@ fn test_engine_capabilities_coverage_azalt_rise_trans_and_batch() {
 
     let caps = engine.capabilities();
     assert_eq!(caps.minor_bodies_loaded_count, 68);
-    assert_eq!(caps.house_systems.len(), 23);
+    assert_eq!(caps.house_systems.len(), 27);
     assert_eq!(caps.ayanamsa_models.len(), 12);
 
     let sun_cov = engine

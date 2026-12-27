@@ -18,7 +18,7 @@ engine = lxephemeris.Engine()
 jd_utc = lxephemeris.utc_from_local(2026, 10, 27, 14, 30, 0.0, tz_name="America/New_York")
 obs = lxephemeris.Observer(latitude_deg=40.7128, longitude_deg=-74.0060, altitude_m=10.0)
 
-# Full natal snapshot: planets, 23 house systems, aspects, Hermetic lots, lunar phase & sect in ~150 µs
+# Full natal snapshot: planets, 27 house systems, aspects, Hermetic lots, lunar phase & sect in ~150 µs
 chart = engine.chart_snapshot(jd_utc, obs)
 ```
 
@@ -28,7 +28,7 @@ chart = engine.chart_snapshot(jd_utc, obs)
 
 Legacy backends stitch together 30-year-old C bindings (`pyswisseph`), `PyEphem`, and `Kerykeion` — inheriting process-global mutable C state, thread race conditions, silent polar house errors, and slow FFI loops. `lxephemeris` replaces the entire stack with a single clean-room Rust engine:
 
-- **One Engine Replaces 6+ Libraries**: Ships 10 planets, **68 JPL minor bodies** (`Chiron`, `Ceres`, `Eris`, `Sedna`, `Lilith (1181)`...), 7 Lunar nodes/apogees, 9 Uranians, **23 house systems** (with explicit polar policies), **43+1 sidereal ayanamsas**, **52 Hipparcos-2/XHIP fixed stars**, solar/lunar **eclipses & occultations**, **Vedic Panchanga / 16 Vargas / Vimshottari Dasha**, **Traditional Sect / Planetary Hours / 7 Hermetic Lots**, **Human Design 64 Gates & `-88°` arc**, **24 Chinese Solar Terms (*Jieqi*)**, and native **Transit / Return / Station / VoC Moon** solvers.
+- **One Engine Replaces 6+ Libraries**: Ships 10 planets, **68 JPL minor bodies** (`Chiron`, `Ceres`, `Eris`, `Sedna`, `Lilith (1181)`...), 7 Lunar nodes/apogees, 9 Uranians, **27 house systems** (with explicit polar policies), **43+1 sidereal ayanamsas**, **52 Hipparcos-2/XHIP fixed stars**, solar/lunar **eclipses & occultations**, **Vedic Panchanga / 16 Vargas / Vimshottari Dasha**, **Traditional Sect / Planetary Hours / 7 Hermetic Lots**, **Human Design 64 Gates & `-88°` arc**, **24 Chinese Solar Terms (*Jieqi*)**, and native **Transit / Return / Station / VoC Moon** solvers.
 - **Lock-Free Thread Safety & Memory Safety**: `#![forbid(unsafe_code)]`, `Send + Sync`, zero global C state, zero locks required across concurrent Tropical, Sidereal, and Topocentric requests.
 - **5–15× Faster**: Single-pass analytical velocity Jacobians (`12.8 µs`/body with speed; `~150 µs`/full natal chart) + GIL-free Rayon multi-core batching.
 - **22 Upstream Bugs Eliminated**: Fixes global C races, `±66°` latitude clamps (**7.85° Svalbard ASC error**), `Mira`/`Mirach` star collisions, star-anchor aberration wobble, and `Sun().hlong` $180^\circ$ inversions.
@@ -57,7 +57,7 @@ If you are building a commercial astrology app, SaaS, or mobile product and don'
 | **Works with 0 External Files** | **✅ Built-in analytical engine (`-3000..+3000`)** | ⚠️ Silent fallback if `.se1` missing | ✅ Bundles `.se1` files | ✅ Analytical only | ❌ Requires downloading `.bsp` |
 | **JPL `DE440s` / `DE441` Precision** | **✅ Native DAF/SPK (`< 0.003"`)** | Compressed `.se1` re-fits | Via `pyswisseph` | ❌ Truncated VSOP87 (multi-arcsec drift) | ✅ Native SPK |
 | **Single Body + Speed Latency** | **`12.8 µs` (analytical Jacobian)** | `~45–90 µs` (3-pt finite diff) | `~25–80 ms` per subject | `~80–150 µs` | `~600–2,000 µs` |
-| **23 Houses & Arctic/Polar Safety** | **✅ All 23 + explicit `PolarPolicy`** | ⚠️ Silent polar fallback & `house_pos=0.0` bug | ❌ Clamps `\|lat\| > 66°` (**7.85° ASC error**) | ❌ No astrological houses | ❌ No astrological houses |
+| **27 Houses & Arctic/Polar Safety** | **✅ All 27 + explicit `PolarPolicy`** | ⚠️ Silent polar fallback & `house_pos=0.0` bug | ❌ Clamps `\|lat\| > 66°` (**7.85° ASC error**) | ❌ No astrological houses | ❌ No astrological houses |
 | **68 Astrological Minor Bodies** | **✅ Single verified `.bsp` + Keplerian fallback** | Manage 68 separate `.se1` files | Partial | ❌ Manual orbital elements | Manual SPK segments |
 | **43+1 Sidereal Ayanamsas** | **✅ Aberration-free star anchors** | ⚠️ `±20.5"` annual aberration wobble on star anchors | ⚠️ Leaves secondary points tropical | ❌ None | ❌ None |
 | **Transit, Return & VoC Moon Solvers** | **✅ Native Rust Newton-Illinois solvers** | ❌ Write your own FFI loops | ❌ Static charts only | ❌ Basic rising/phase only | Discrete `almanac` only |

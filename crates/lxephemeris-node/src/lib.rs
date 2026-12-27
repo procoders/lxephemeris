@@ -14,12 +14,12 @@
 use lxephemeris_core::{
     azalt as core_azalt, body_display_name, find_star_by_name_or_bayer,
     gauquelin_sectors as core_gauquelin_sectors, house_of_lon as core_house_of_lon,
-    houses_armc_with_sidereal, julday as core_julday, load_custom_stars_file,
+    houses_armc_with_context, julday as core_julday, load_custom_stars_file,
     map_zodiac_placement as core_map_zodiac_placement, revjul as core_revjul, AbMode,
     AspectPreset, AtmosphereParams, AyanamsaModel, AyanamsaValue, BodyId, CalcOptions, CalcResult,
     CalendarKind, DeclinationExtremumEvent, DeltaTInfo, DiscMode, EclNutInfo, EclipseOptions,
     Engine, EngineConfig, EphemerisError, Equinox, HeliacalOptions, HeliacalResult, HipId,
-    HorizontalCoords, HouseOptions, HouseSystem, HousesResult, HypotheticalId,
+    HorizontalCoords, HouseContext, HouseOptions, HouseSystem, HousesResult, HypotheticalId,
     LongitudeCrossingEvent, LunarEclipseInfo, LunarOccultationInfo, LunarPhaseEvent,
     LunarPhaseSummary, LunarPointId, MpcNumber, NodesApsidesResult, NutationMode, Observer, Origin,
     ParanEvent, ParanOptions, PhenomenaResult, Plane, PlanetId, PolarPolicy, RiseTransEvent,
@@ -4428,6 +4428,7 @@ impl JsSweAdapter {
         self.houses_ex_core(jd_ut, lat_deg, lon_deg, hsys, Some(0))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn houses_armc_core(
         &self,
         armc_deg: f64,
@@ -4435,11 +4436,24 @@ impl JsSweAdapter {
         eps_deg: f64,
         hsys: Option<String>,
         sun_decl_deg: Option<f64>,
+        anchor_lon_deg: Option<f64>,
+        sun_lon_deg: Option<f64>,
+        moon_lon_deg: Option<f64>,
+        is_day_chart: Option<bool>,
+        ayanamsa_deg: Option<f64>,
     ) -> Result<JsSweHousesOut, String> {
         let ch = hsys.as_deref().unwrap_or("P").chars().next().unwrap_or('P');
+        let ctx = HouseContext {
+            sun_declination_deg: sun_decl_deg,
+            sidereal_offset_deg: ayanamsa_deg.unwrap_or(0.0),
+            anchor_lon_deg,
+            sun_lon_deg,
+            moon_lon_deg,
+            is_day_chart,
+        };
         let g = self.inner.lock().map_err(|e| e.to_string())?;
         let (cusps, ascmc) = g
-            .houses_armc_ex(armc_deg, lat_deg, eps_deg, ch, sun_decl_deg)
+            .houses_armc_with_context(armc_deg, lat_deg, eps_deg, ch, sun_decl_deg, ctx)
             .map_err(|e| format_js_error(&e))?;
         Ok(JsSweHousesOut {
             cusps: cusps.to_vec(),
@@ -4844,6 +4858,7 @@ impl JsSweAdapter {
     }
 
     #[napi]
+    #[allow(clippy::too_many_arguments)]
     pub fn houses_armc(
         &self,
         armc_deg: f64,
@@ -4851,9 +4866,25 @@ impl JsSweAdapter {
         eps_deg: f64,
         hsys: Option<String>,
         sun_decl_deg: Option<f64>,
+        anchor_lon_deg: Option<f64>,
+        sun_lon_deg: Option<f64>,
+        moon_lon_deg: Option<f64>,
+        is_day_chart: Option<bool>,
+        ayanamsa_deg: Option<f64>,
     ) -> napi::Result<JsSweHousesOut> {
-        self.houses_armc_core(armc_deg, lat_deg, eps_deg, hsys, sun_decl_deg)
-            .map_err(napi::Error::from_reason)
+        self.houses_armc_core(
+            armc_deg,
+            lat_deg,
+            eps_deg,
+            hsys,
+            sun_decl_deg,
+            anchor_lon_deg,
+            sun_lon_deg,
+            moon_lon_deg,
+            is_day_chart,
+            ayanamsa_deg,
+        )
+        .map_err(napi::Error::from_reason)
     }
 
     #[napi]
@@ -5317,6 +5348,10 @@ pub fn houses_armc_core(
     ayanamsa_deg: Option<f64>,
     sun_decl_deg: Option<f64>,
     include_speed: Option<bool>,
+    anchor_lon_deg: Option<f64>,
+    sun_lon_deg: Option<f64>,
+    moon_lon_deg: Option<f64>,
+    is_day_chart: Option<bool>,
 ) -> Result<JsHouseResult, String> {
     let sys_str = system.as_deref().unwrap_or("P");
     let ch = sys_str.chars().next().unwrap_or(' ');
@@ -5330,15 +5365,16 @@ pub fn houses_armc_core(
         nutation: NutationMode::True,
         include_speed: include_speed.unwrap_or(true),
     };
-    let res = houses_armc_with_sidereal(
-        armc_deg,
-        latitude_deg,
-        eps_true_deg,
-        sun_decl_deg.unwrap_or(0.0),
-        ayanamsa_deg.unwrap_or(0.0),
-        opts,
-    )
-    .map_err(|e| format_js_error(&e))?;
+    let ctx = HouseContext {
+        sun_declination_deg: Some(sun_decl_deg.unwrap_or(0.0)),
+        sidereal_offset_deg: ayanamsa_deg.unwrap_or(0.0),
+        anchor_lon_deg,
+        sun_lon_deg,
+        moon_lon_deg,
+        is_day_chart,
+    };
+    let res = houses_armc_with_context(armc_deg, latitude_deg, eps_true_deg, ctx, opts)
+        .map_err(|e| format_js_error(&e))?;
     Ok(JsHouseResult::from(res))
 }
 
@@ -5400,6 +5436,10 @@ pub fn houses_armc(
     ayanamsa_deg: Option<f64>,
     sun_decl_deg: Option<f64>,
     include_speed: Option<bool>,
+    anchor_lon_deg: Option<f64>,
+    sun_lon_deg: Option<f64>,
+    moon_lon_deg: Option<f64>,
+    is_day_chart: Option<bool>,
 ) -> napi::Result<JsHouseResult> {
     houses_armc_core(
         armc_deg,
@@ -5410,6 +5450,10 @@ pub fn houses_armc(
         ayanamsa_deg,
         sun_decl_deg,
         include_speed,
+        anchor_lon_deg,
+        sun_lon_deg,
+        moon_lon_deg,
+        is_day_chart,
     )
     .map_err(napi::Error::from_reason)
 }

@@ -1754,6 +1754,69 @@ pub fn calc_lots_from_positions(
     ]
 }
 
+/// Evaluates all 7 Classical Hermetic Lots inside an existing [`Moment`] using precomputed
+/// `houses`, `is_day_chart`, and `body_opts` (applying orientation-aware house placement for
+/// inverted polar Savard-A rings).
+pub(crate) fn calc_lots_in_moment(
+    engine: &Engine,
+    moment: &crate::moment::Moment<'_>,
+    observer: ObserverLocation,
+    houses: &crate::houses::HousesResult,
+    is_day_chart: bool,
+    house_options: HouseOptions,
+    body_opts: CalcOptions,
+) -> Result<Vec<HermeticLot>, EphemerisError> {
+    let sun = engine.calc_in_moment(moment, BodyId::Planet(PlanetId::Sun), body_opts)?;
+    let moon = engine.calc_in_moment(moment, BodyId::Planet(PlanetId::Moon), body_opts)?;
+    let mercury = engine.calc_in_moment(moment, BodyId::Planet(PlanetId::Mercury), body_opts)?;
+    let venus = engine.calc_in_moment(moment, BodyId::Planet(PlanetId::Venus), body_opts)?;
+    let mars = engine.calc_in_moment(moment, BodyId::Planet(PlanetId::Mars), body_opts)?;
+    let jupiter = engine.calc_in_moment(moment, BodyId::Planet(PlanetId::Jupiter), body_opts)?;
+    let saturn = engine.calc_in_moment(moment, BodyId::Planet(PlanetId::Saturn), body_opts)?;
+
+    let mut lots = calc_lots_from_positions(
+        houses.angles.asc_deg,
+        &houses.cusps_deg,
+        is_day_chart,
+        sun.lon_deg,
+        moon.lon_deg,
+        mercury.lon_deg,
+        venus.lon_deg,
+        mars.lon_deg,
+        jupiter.lon_deg,
+        saturn.lon_deg,
+    )
+    .to_vec();
+
+    if houses.effective_house_system == crate::types::HouseSystem::SavardA
+        && !crate::houses::is_cusp_ring_monotonic(&houses.cusps_deg)
+    {
+        let eps_deg = match house_options.nutation {
+            NutationMode::True => moment.center().frame.true_eps_rad.to_degrees(),
+            NutationMode::Mean => moment.center().frame.eps0_rad.to_degrees(),
+        };
+        let house_aya_deg = match house_options.zodiac {
+            Zodiac::Sidereal(m) => moment.ayanamsa(m, house_options.nutation)?.effective_deg,
+            Zodiac::Tropical => 0.0,
+        };
+        for lot in &mut lots {
+            let trop_lon = (lot.lon_deg + house_aya_deg).rem_euclid(360.0);
+            if let Ok(hp) = crate::houses::house_pos(
+                houses.angles.armc_deg,
+                observer.latitude_deg,
+                eps_deg,
+                crate::types::HouseSystem::SavardA,
+                trop_lon,
+                0.0,
+            ) {
+                lot.house_number = (hp.floor() as u8).clamp(1, 12);
+            }
+        }
+    }
+
+    Ok(lots)
+}
+
 /// Evaluates all 7 Classical Hermetic Lots of Paulus Alexandrinus (`Fortune`, `Spirit`, `Eros`,
 /// `Necessity`, `Courage`, `Victory`, `Nemesis`) at `input` for `observer` and `house_options`.
 pub fn calc_lots(
@@ -1776,27 +1839,15 @@ pub fn calc_lots(
         include_speed: false,
     };
 
-    let sun = engine.calc_in_moment(&moment, BodyId::Planet(PlanetId::Sun), body_opts)?;
-    let moon = engine.calc_in_moment(&moment, BodyId::Planet(PlanetId::Moon), body_opts)?;
-    let mercury = engine.calc_in_moment(&moment, BodyId::Planet(PlanetId::Mercury), body_opts)?;
-    let venus = engine.calc_in_moment(&moment, BodyId::Planet(PlanetId::Venus), body_opts)?;
-    let mars = engine.calc_in_moment(&moment, BodyId::Planet(PlanetId::Mars), body_opts)?;
-    let jupiter = engine.calc_in_moment(&moment, BodyId::Planet(PlanetId::Jupiter), body_opts)?;
-    let saturn = engine.calc_in_moment(&moment, BodyId::Planet(PlanetId::Saturn), body_opts)?;
-
-    Ok(calc_lots_from_positions(
-        houses.angles.asc_deg,
-        &houses.cusps_deg,
+    calc_lots_in_moment(
+        engine,
+        &moment,
+        observer,
+        &houses,
         sect.is_day_chart,
-        sun.lon_deg,
-        moon.lon_deg,
-        mercury.lon_deg,
-        venus.lon_deg,
-        mars.lon_deg,
-        jupiter.lon_deg,
-        saturn.lon_deg,
+        house_options,
+        body_opts,
     )
-    .to_vec())
 }
 
 #[cfg(test)]

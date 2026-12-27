@@ -610,5 +610,52 @@ assert.ok(ayaEx.ayanamsa >= 23.0 && ayaEx.ayanamsa <= 25.0);
 const sunICusps = sweAuto.housesArmc(120.0, 51.5, 23.4392911, "i", 10.0);
 assert.equal(sunICusps.cusps.length, 12);
 
+// 12.8 27 House Systems: Savard-A ('J') and Whole Sign from Fortune/Sun/Moon ('f', 's', 'm')
+const caps27 = JSON.parse(engineSpk.capabilitiesJson());
+assert.equal(caps27.house_systems.length, 27);
+for (const code of ["J", "f", "s", "m"]) {
+  assert.ok(caps27.house_systems.includes(code), `missing house system ${code}`);
+}
+const savardRefs = [
+  [10.0, 50.0, [143.9000999, 161.2401223, 57.2023776, 93.4441762]],
+  [123.4, -33.9, [253.7577651, 273.0332092, 159.3586742, 193.3900222]],
+  [200.0, 5.0, [305.5824394, 329.0445870, 248.3096576, 268.5223940]],
+  [300.0, 64.0, [109.4077801, 113.8271296, 303.7277414, 319.7406517]],
+  [45.0, 0.0, [152.5007920, 176.5240918, 92.9269414, 113.6620700]],
+];
+for (const [armc, lat, expected] of savardRefs) {
+  const hJ = addon.housesArmc(armc, 23.44, lat, "J");
+  const actual = [hJ.cuspsDeg[1], hJ.cuspsDeg[2], hJ.cuspsDeg[10], hJ.cuspsDeg[11]];
+  for (let i = 0; i < 4; i++) {
+    assert.ok(Math.abs(actual[i] - expected[i]) < 1e-6, `Savard-A mismatch at ${armc}/${lat}`);
+  }
+}
+const obsPrague = { latitudeDeg: 50.0755, longitudeDeg: 14.4378, altitudeM: 0.0 };
+const jdDayPrague = addon.julday(1990, 6, 15, 12.5, "gregorian");
+const sunDay = engineSpk.calc("Sun", jdDayPrague, "UT1", null);
+const moonDay = engineSpk.calc("Moon", jdDayPrague, "UT1", null);
+const hSun = engineSpk.houses(jdDayPrague, obsPrague, "s", "UT1");
+const hMoon = engineSpk.houses(jdDayPrague, obsPrague, "m", "UT1");
+const hFort = engineSpk.houses(jdDayPrague, obsPrague, "f", "UT1");
+assert.equal(addon.houseOfLon(sunDay.lonDeg, hSun.cuspsDeg), 1);
+assert.equal(addon.houseOfLon(moonDay.lonDeg, hMoon.cuspsDeg), 1);
+const fortLon = (((hFort.ascDeg + moonDay.lonDeg - sunDay.lonDeg) % 360) + 360) % 360;
+assert.equal(addon.houseOfLon(fortLon, hFort.cuspsDeg), 1);
+assert.ok(Math.abs(sweAuto.housePos(10.0, 50.0, 23.44, [142.0, 5.0], "J") - 1.733730336762053) < 1e-12);
+assert.ok(Math.abs(sweAuto.housePos(10.0, 50.0, 23.44, [142.0, -5.0], "J") - 2.0341338674508385) < 1e-12);
+const polJ = sweAuto.housesArmc(270.0, 78.22, 23.44, "J");
+assert.ok(Math.abs(polJ.ascmc[1] - 90.0) < 1e-9);
+assert.ok(Math.abs(polJ.cusps[9] - 90.0) < 1e-9);
+const hCompF = addon.housesArmc(10.0, 23.44, 50.0, "f", "strict", 0.0, 0.0, true, 137.5);
+assert.equal(hCompF.cuspsDeg[0], 120.0);
+const sweCompF = sweAuto.housesArmc(10.0, 50.0, 23.44, "f", null, 215.0);
+assert.equal(sweCompF.cusps[0], 210.0);
+assert.equal(
+  addon.houseOfLon(120.0, [0, 30, 60, 90, 120, 120, 180, 210, 240, 270, 300, 330]),
+  6
+);
+const narrowL = addon.housesArmc(340.82, 23.44, 69.65, "L", "strict", 0.0, 0.0, false);
+assert.equal(addon.houseOfLon(narrowL.cuspsDeg[1] - 0.009, narrowL.cuspsDeg, 0.01), 2);
+
 const tTotal = (performance.now() - tStart).toFixed(1);
 console.log(`\nAll Wave B, C, F & H Node.js SDK tests PASSED in ${tTotal} ms!`);

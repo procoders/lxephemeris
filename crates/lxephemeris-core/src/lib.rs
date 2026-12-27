@@ -94,8 +94,9 @@ pub use heliacal::{
 };
 pub use houses::{
     asc1, calc_houses, compute_angles, gauquelin_sectors, house_of_lon, house_pos, houses_armc,
-    houses_armc_with_sidereal, is_cusp_ring_monotonic, porphyry_cusps, GauquelinResult,
-    HouseAngles, HouseOptions, HousesResult,
+    houses_armc_with_context, houses_armc_with_sidereal, is_cusp_ring_monotonic,
+    is_ecliptic_lon_above_horizon, lot_of_fortune_lon, porphyry_cusps, whole_signs_from,
+    GauquelinResult, HouseAngles, HouseContext, HouseOptions, HousesResult,
 };
 pub use hypothetical::{
     calc_hypothetical_in_moment, eval_hypothetical_vector_au, hypothetical_elements,
@@ -199,14 +200,14 @@ mod tests {
     }
 
     #[test]
-    fn test_house_systems_23_case_sensitive() {
-        assert_eq!(HouseSystem::ALL.len(), 23);
+    fn test_house_systems_27_case_sensitive() {
+        assert_eq!(HouseSystem::ALL.len(), 27);
         for hs in HouseSystem::ALL {
             let code = hs.code();
             let parsed = HouseSystem::from_code(code);
             assert_eq!(parsed, Ok(hs));
         }
-        // Distinguish 'I' (Sunshine Treindl) and 'i' (Sunshine Makransky alt)
+        // Distinguish 'I' vs 'i', and 'F'/'S'/'M' vs 'f'/'s'/'m'
         assert_eq!(
             HouseSystem::from_code('I'),
             Ok(HouseSystem::SunshineTreindl)
@@ -215,7 +216,20 @@ mod tests {
             HouseSystem::from_code('i'),
             Ok(HouseSystem::SunshineMakransky)
         );
-        // 'G' (Gauquelin) is not one of the 23 mandatory house system codes
+        assert_eq!(HouseSystem::from_code('J'), Ok(HouseSystem::SavardA));
+        assert_eq!(
+            HouseSystem::from_code('f'),
+            Ok(HouseSystem::WholeSignFromFortune)
+        );
+        assert_eq!(
+            HouseSystem::from_code('s'),
+            Ok(HouseSystem::WholeSignFromSun)
+        );
+        assert_eq!(
+            HouseSystem::from_code('m'),
+            Ok(HouseSystem::WholeSignFromMoon)
+        );
+        // 'G' (Gauquelin) is 36 sectors, not a 12-house system code
         assert!(HouseSystem::from_code('G').is_err());
     }
 

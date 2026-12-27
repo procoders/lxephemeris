@@ -560,7 +560,8 @@ export type BodyName =
 
 export type HouseSystemCode =
   | 'P' | 'K' | 'O' | 'R' | 'C' | 'A' | 'E' | 'V' | 'W' | 'X' | 'M' | 'B'
-  | 'F' | 'G' | 'H' | 'T' | 'U' | 'Y' | 'D' | 'I' | 'L' | 'N' | 'S'
+  | 'F' | 'G' | 'H' | 'T' | 'U' | 'Y' | 'D' | 'I' | 'i' | 'L' | 'Q' | 'N' | 'S'
+  | 'J' | 'f' | 's' | 'm'
   | (string & {});
 
 export type AyanamsaName =
@@ -1288,7 +1289,13 @@ export declare class JsSweAdapter {
     armcDeg: number,
     latDeg: number,
     epsDeg: number,
-    hsys?: string | undefined | null
+    hsys?: string | undefined | null,
+    sunDeclDeg?: number | undefined | null,
+    anchorLonDeg?: number | undefined | null,
+    sunLonDeg?: number | undefined | null,
+    moonLonDeg?: number | undefined | null,
+    isDayChart?: boolean | undefined | null,
+    ayanamsaDeg?: number | undefined | null
   ): JsSweHousesOut;
   azalt(
     jdUt: number,
@@ -1390,7 +1397,11 @@ export declare function housesArmc(
   polarPolicy?: string | undefined | null,
   ayanamsaDeg?: number | undefined | null,
   sunDeclDeg?: number | undefined | null,
-  includeSpeed?: boolean | undefined | null
+  includeSpeed?: boolean | undefined | null,
+  anchorLonDeg?: number | undefined | null,
+  sunLonDeg?: number | undefined | null,
+  moonLonDeg?: number | undefined | null,
+  isDayChart?: boolean | undefined | null
 ): JsHouseResult;
 
 export declare function houseOfLon(

@@ -1,4 +1,4 @@
-//! All 23 case-sensitive Astrological House Systems (`P, K, O, R, C, A, W, B, M, T, U, X, V, L, Q, I, i, F, N, S, D, Y, H`),
+//! All 27 case-sensitive Astrological House Systems (`P, K, O, R, C, A, W, B, M, T, U, X, V, L, Q, I, i, F, N, S, D, Y, H, J, f, s, m`),
 //! `houses_armc`, 8 chart angles (`ASC`, `MC`, `ARMC`, `Vertex`, `Equatorial ASC`, `Co-ASC Koch`,
 //! `Co-ASC Munkasey`, `Polar ASC`), cusp & angle speeds (`deg/day`), 36 Gauquelin sectors,
 //! and strict polar policy enforcement (`PolarPolicy::Strict` default vs `PolarPolicy::FallbackToPorphyry`).
@@ -24,7 +24,7 @@ use sofars::erst::gst06;
 /// Options for house cusp and angle computation (`Engine::houses` and `houses_armc`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HouseOptions {
-    /// Requested house system (`P, K, O, R, C, A, W, B, M, T, U, X, V, L, Q, I, i, F, N, S, D, Y, H`).
+    /// Requested house system (`P, K, O, R, C, A, W, B, M, T, U, X, V, L, Q, I, i, F, N, S, D, Y, H, J, f, s, m`).
     pub system: HouseSystem,
     /// Behaviour inside the polar circle ($|\phi| \ge 90^\circ - \varepsilon$); defaults to `PolarPolicy::Strict`.
     pub polar_policy: PolarPolicy,
@@ -34,6 +34,29 @@ pub struct HouseOptions {
     pub nutation: NutationMode,
     /// Whether to compute angular velocities (`deg/day`) for cusps and angles.
     pub include_speed: bool,
+}
+
+/// Optional astronomical context for [`houses_armc_with_context`] when evaluating house systems
+/// that depend on solar declination (`I`, `i`) or planetary longitudes (`f`, `s`, `m`) without an epoch.
+///
+/// `anchor_lon_deg`, `sun_lon_deg`, and `moon_lon_deg` are expressed in the **target zodiac**
+/// (tropical when `sidereal_offset_deg == 0.0`, sidereal when `sidereal_offset_deg != 0.0`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct HouseContext {
+    /// Apparent solar declination in degrees (used by Sunshine `'I'` and `'i'`).
+    pub sun_declination_deg: Option<f64>,
+    /// Sidereal ayanamsa offset in degrees (`0.0` for tropical).
+    pub sidereal_offset_deg: f64,
+    /// Explicit 1st-house sign anchor longitude in the target zodiac (overrides `sun_lon_deg`/`moon_lon_deg`
+    /// for `'f'`, `'s'`, `'m'`; e.g., composite midpoint Lot of Fortune or progressed luminary).
+    pub anchor_lon_deg: Option<f64>,
+    /// Sun ecliptic longitude in the target zodiac (used by `'s'` and `'f'` when `anchor_lon_deg` is `None`).
+    pub sun_lon_deg: Option<f64>,
+    /// Moon ecliptic longitude in the target zodiac (used by `'f'` and `'m'` when `anchor_lon_deg` is `None`).
+    pub moon_lon_deg: Option<f64>,
+    /// Optional explicit diurnal/nocturnal sect override for `'f'` (`true` = day, `false` = night).
+    /// When `None`, derived from the Sun's airless geometric horizon altitude ($h_\odot \ge 0^\circ$).
+    pub is_day_chart: Option<bool>,
 }
 
 impl Default for HouseOptions {
@@ -109,12 +132,103 @@ pub fn is_cusp_ring_monotonic(cusps_deg: &[f64; 12]) -> bool {
     (total_arc - 360.0).abs() < 1e-4
 }
 
+/// Returns the 12 whole-sign house cusps (`0°` of each sign) starting from the sign holding `lon_deg`.
+#[must_use]
+pub fn whole_signs_from(lon_deg: f64) -> [f64; 12] {
+    let mut lon = lon_deg.rem_euclid(360.0);
+    if lon >= 360.0 {
+        lon = 0.0;
+    }
+    // Guard against sub-picodegree IEEE-754 rounding immediately below a 30° sign boundary
+    let rem = lon.rem_euclid(30.0);
+    if (30.0 - rem) <= 1.0e-12 {
+        lon = (lon + (30.0 - rem)).rem_euclid(360.0);
+        if lon >= 360.0 {
+            lon = 0.0;
+        }
+    }
+    let base = (lon / 30.0).floor() * 30.0;
+    std::array::from_fn(|i| {
+        let v = (base + (i as f64) * 30.0).rem_euclid(360.0);
+        if v >= 360.0 { 0.0 } else { v }
+    })
+}
+
+/// Evaluates the classical Hellenistic Lot of Fortune longitude in `[0, 360)`:
+/// `ASC + (Moon - Sun)` by day, `ASC + (Sun - Moon)` by night.
+#[must_use]
+pub fn lot_of_fortune_lon(asc_deg: f64, sun_lon_deg: f64, moon_lon_deg: f64, by_day: bool) -> f64 {
+    let delta = if by_day {
+        moon_lon_deg - sun_lon_deg
+    } else {
+        sun_lon_deg - moon_lon_deg
+    };
+    let wrapped = (asc_deg + delta).rem_euclid(360.0);
+    if wrapped >= 360.0 { 0.0 } else { wrapped }
+}
+
+/// Returns `true` when an ecliptic point ($\beta = 0^\circ$) at `tropical_lon_deg` is on or above
+/// the true geometric horizon (airless, no refraction) for `(armc_deg, latitude_deg, obliquity_deg)`.
+#[must_use]
+pub fn is_ecliptic_lon_above_horizon(
+    tropical_lon_deg: f64,
+    armc_deg: f64,
+    latitude_deg: f64,
+    obliquity_deg: f64,
+) -> bool {
+    let lon = tropical_lon_deg.rem_euclid(360.0);
+    let (sin_l, cos_l) = lon.to_radians().sin_cos();
+    let (sin_e, cos_e) = obliquity_deg.to_radians().sin_cos();
+    let ra_deg = (sin_l * cos_e).atan2(cos_l).to_degrees().rem_euclid(360.0);
+    let dec_rad = (sin_l * sin_e).clamp(-1.0, 1.0).asin();
+    let ha_deg = (armc_deg - ra_deg + 180.0).rem_euclid(360.0) - 180.0;
+    let lat_rad = latitude_deg.to_radians();
+    let sin_alt =
+        lat_rad.sin() * dec_rad.sin() + lat_rad.cos() * dec_rad.cos() * ha_deg.to_radians().cos();
+    sin_alt >= -1.0e-12
+}
+
+/// Evaluates diurnal/nocturnal chart sect from the Sun's true airless topocentric altitude
+/// ($h_{\odot,\text{true}} \ge 0^\circ$) inside `moment` for `observer`, matching `almanac::chart_sect`.
+pub(crate) fn sun_is_day_in_moment(
+    moment: &Moment<'_>,
+    observer: Observer,
+) -> Result<bool, EphemerisError> {
+    let eq_opts = CalcOptions {
+        origin: Origin::Topocentric(observer),
+        plane: Plane::Equatorial,
+        equinox: Equinox::OfDate,
+        nutation: NutationMode::True,
+        aberration: AbMode::Apparent,
+        zodiac: Zodiac::Tropical,
+        include_speed: false,
+    };
+    let eq_res = crate::astrometry::calc_spk_body_in_moment(
+        moment,
+        crate::types::BodyId::Planet(PlanetId::Sun),
+        &eq_opts,
+    )?;
+    let hz = crate::astrometry::azalt(
+        observer,
+        moment.center().gast_rad,
+        eq_res.lon_deg,
+        eq_res.lat_deg,
+        crate::astrometry::AtmosphereParams::default(),
+    );
+    Ok(hz.altitude_true_deg >= 0.0)
+}
+
 /// Determines which house (`1..=12`) contains ecliptic longitude `lon_deg` using half-open intervals
 /// $[c_i - \varepsilon, c_{i+1} - \varepsilon)$ with boundary tolerance `eps_deg` (default `1e-9°`, `R4.5`),
 /// ensuring that a body within `eps_deg` of cusp $i+1$ is placed into house $i+1$ rather than falling
-/// into house $i$ due to floating-point rounding.
+/// into house $i$ due to floating-point rounding, and never assigning a point to a zero-width
+/// (collapsed) house when a non-empty house opens at the same longitude.
 #[must_use]
 pub fn house_of_lon(lon_deg: f64, cusps_deg: &[f64; 12], eps_deg: f64) -> u8 {
+    /// Symmetric angular coincidence threshold used to detect zero-width (collapsed) houses,
+    /// kept strictly independent of the caller's cusp-snapping tolerance `eps_deg`.
+    const COLLAPSED_CUSP_EPS_DEG: f64 = 1.0e-12;
+
     if !lon_deg.is_finite() {
         return 1;
     }
@@ -125,15 +239,14 @@ pub fn house_of_lon(lon_deg: f64, cusps_deg: &[f64; 12], eps_deg: f64) -> u8 {
         1.0e-9
     };
 
-    // 1. Check if `lon` is within `tol` of any cusp `c_i`; if so, assign to House `i + 1`.
-    for (i, &c) in cusps_deg.iter().enumerate() {
-        let diff = (lon - c.rem_euclid(360.0) + 180.0).rem_euclid(360.0) - 180.0;
-        if diff.abs() <= tol {
-            return (i + 1) as u8;
-        }
-    }
+    let is_collapsed = |c_start: f64, c_end: f64| -> bool {
+        let signed_span = (c_end - c_start + 180.0).rem_euclid(360.0) - 180.0;
+        signed_span.abs() <= COLLAPSED_CUSP_EPS_DEG
+    };
 
-    // 2. Otherwise, check which half-open arc [c_i, c_{(i+1)%12}) contains `lon`.
+    // 1. Check if `lon` is within `tol` of any cusp `c_i`; skip collapsed zero-width houses
+    // so a point on a degenerate cusp (e.g. polar Pullen SD) enters the non-empty house opening there.
+    let mut collapsed_cusp_match: Option<u8> = None;
     for i in 0..12 {
         let c_start = cusps_deg.get(i).copied().unwrap_or(0.0).rem_euclid(360.0);
         let c_end = cusps_deg
@@ -141,6 +254,28 @@ pub fn house_of_lon(lon_deg: f64, cusps_deg: &[f64; 12], eps_deg: f64) -> u8 {
             .copied()
             .unwrap_or(0.0)
             .rem_euclid(360.0);
+        let diff = (lon - c_start + 180.0).rem_euclid(360.0) - 180.0;
+        if diff.abs() <= tol {
+            if !is_collapsed(c_start, c_end) {
+                return (i + 1) as u8;
+            }
+            if collapsed_cusp_match.is_none() {
+                collapsed_cusp_match = Some((i + 1) as u8);
+            }
+        }
+    }
+
+    // 2. Otherwise, check which non-collapsed half-open arc [c_i, c_{(i+1)%12}) contains `lon`.
+    for i in 0..12 {
+        let c_start = cusps_deg.get(i).copied().unwrap_or(0.0).rem_euclid(360.0);
+        let c_end = cusps_deg
+            .get((i + 1) % 12)
+            .copied()
+            .unwrap_or(0.0)
+            .rem_euclid(360.0);
+        if is_collapsed(c_start, c_end) {
+            continue;
+        }
         let span = (c_end - c_start).rem_euclid(360.0);
         let offset = (lon - c_start).rem_euclid(360.0);
         if offset < span {
@@ -148,7 +283,7 @@ pub fn house_of_lon(lon_deg: f64, cusps_deg: &[f64; 12], eps_deg: f64) -> u8 {
         }
     }
 
-    1
+    collapsed_cusp_match.unwrap_or(1)
 }
 
 mod serde_array36 {
@@ -799,19 +934,115 @@ fn eval_raw_house_cusps(
                 c12_h,
             ])
         }
+        HouseSystem::SavardA => {
+            // John J. G. Savard's interpretation of Albategnius (Swiss Ephemeris 'J'):
+            // On the prime vertical declination runs from 0 at East to `lat_deg` at Zenith.
+            // Divide at 1/3 and 2/3 of `lat_deg` in declination, then project through North/South
+            // horizon points onto the ecliptic.
+            let reached = |thirds: f64| -> f64 {
+                if lat_deg.abs() < 1.0e-6 {
+                    (thirds / 3.0).asin()
+                } else {
+                    ((p_rad * thirds / 3.0).sin() / p_rad.sin())
+                        .clamp(-1.0, 1.0)
+                        .asin()
+                }
+            };
+            let carried = |alt_rad: f64| -> f64 {
+                let (sin_a, cos_a) = alt_rad.sin_cos();
+                let divided = [
+                    cos_a * east[0] + sin_a * zenith[0],
+                    cos_a * east[1] + sin_a * zenith[1],
+                    cos_a * east[2] + sin_a * zenith[2],
+                ];
+                let normal = crate::frame::vec_cross(&north, &divided);
+                great_circle_ecl_lon(normal, divided, eps_rad)
+            };
+            let first = reached(1.0);
+            let second = reached(2.0);
+            let c12 = carried(first);
+            let c11 = carried(second);
+            let c9 = carried(std::f64::consts::PI - second);
+            let c8 = carried(std::f64::consts::PI - first);
+            let c2 = (c8 + 180.0).rem_euclid(360.0);
+            let c3 = (c9 + 180.0).rem_euclid(360.0);
+            Ok(sym_cusps(c11, c12, c2, c3))
+        }
+        HouseSystem::WholeSignFromFortune
+        | HouseSystem::WholeSignFromSun
+        | HouseSystem::WholeSignFromMoon => {
+            // Handled directly in `houses_armc_with_context` using target-zodiac anchor context.
+            Err(EphemerisError::InvalidInput {
+                message: format!(
+                    "HouseSystem('{}') requires planetary anchor context; call Engine::houses or houses_armc_with_context",
+                    system.code()
+                ),
+            })
+        }
+    }
+}
+
+/// Resolves the target-zodiac anchor longitude for `'f'`, `'s'`, or `'m'` from [`HouseContext`].
+fn resolve_whole_sign_anchor_lon(
+    system: HouseSystem,
+    armc_deg: f64,
+    latitude_deg: f64,
+    obliquity_deg: f64,
+    target_asc_deg: f64,
+    ctx: HouseContext,
+) -> Result<f64, EphemerisError> {
+    match system {
+        HouseSystem::WholeSignFromSun => ctx.anchor_lon_deg.or(ctx.sun_lon_deg).ok_or_else(|| {
+            EphemerisError::InvalidInput {
+                message: "HouseSystem('s') requires sun_lon_deg or anchor_lon_deg in HouseContext when called via houses_armc"
+                    .to_owned(),
+            }
+        }),
+        HouseSystem::WholeSignFromMoon => ctx.anchor_lon_deg.or(ctx.moon_lon_deg).ok_or_else(|| {
+            EphemerisError::InvalidInput {
+                message: "HouseSystem('m') requires moon_lon_deg or anchor_lon_deg in HouseContext when called via houses_armc"
+                    .to_owned(),
+            }
+        }),
+        HouseSystem::WholeSignFromFortune => {
+            if let Some(anchor) = ctx.anchor_lon_deg {
+                return Ok(anchor);
+            }
+            let sun_lon = ctx.sun_lon_deg.ok_or_else(|| EphemerisError::InvalidInput {
+                message: "HouseSystem('f') requires sun_lon_deg and moon_lon_deg (or anchor_lon_deg) in HouseContext when called via houses_armc"
+                    .to_owned(),
+            })?;
+            let moon_lon = ctx.moon_lon_deg.ok_or_else(|| EphemerisError::InvalidInput {
+                message: "HouseSystem('f') requires sun_lon_deg and moon_lon_deg (or anchor_lon_deg) in HouseContext when called via houses_armc"
+                    .to_owned(),
+            })?;
+            let by_day = ctx.is_day_chart.unwrap_or_else(|| {
+                let sun_trop_lon = (sun_lon + ctx.sidereal_offset_deg).rem_euclid(360.0);
+                is_ecliptic_lon_above_horizon(sun_trop_lon, armc_deg, latitude_deg, obliquity_deg)
+            });
+            Ok(lot_of_fortune_lon(target_asc_deg, sun_lon, moon_lon, by_day))
+        }
+        _ => Err(EphemerisError::InvalidInput {
+            message: format!(
+                "HouseSystem('{}') is not an anchor-based whole-sign system",
+                system.code()
+            ),
+        }),
     }
 }
 
 /// Evaluates house cusps and angles directly from `armc_deg`, geographic `latitude_deg`,
-/// ecliptic `obliquity_deg`, `sun_declination_deg`, and `sidereal_offset_deg` (`ARCHITECTURE.md` §2.4).
-pub fn houses_armc_with_sidereal(
+/// ecliptic `obliquity_deg`, and full [`HouseContext`] (`sun_declination_deg`, `sidereal_offset_deg`,
+/// and optional anchor/luminary longitudes for `'f'`, `'s'`, `'m'`).
+pub fn houses_armc_with_context(
     armc_deg: f64,
     latitude_deg: f64,
     obliquity_deg: f64,
-    sun_declination_deg: f64,
-    sidereal_offset_deg: f64,
+    ctx: HouseContext,
     options: HouseOptions,
 ) -> Result<HousesResult, EphemerisError> {
+    let sun_declination_deg = ctx.sun_declination_deg.unwrap_or(0.0);
+    let sidereal_offset_deg = ctx.sidereal_offset_deg;
     if !armc_deg.is_finite()
         || !latitude_deg.is_finite()
         || !(-90.0..=90.0).contains(&latitude_deg)
@@ -821,6 +1052,9 @@ pub fn houses_armc_with_sidereal(
         || !sun_declination_deg.is_finite()
         || !(-90.0..=90.0).contains(&sun_declination_deg)
         || !sidereal_offset_deg.is_finite()
+        || ctx.anchor_lon_deg.is_some_and(|v| !v.is_finite())
+        || ctx.sun_lon_deg.is_some_and(|v| !v.is_finite())
+        || ctx.moon_lon_deg.is_some_and(|v| !v.is_finite())
     {
         return Err(EphemerisError::InvalidInput {
             message: format!(
@@ -834,8 +1068,8 @@ pub fn houses_armc_with_sidereal(
     let polar_limit_deg = 90.0 - obliquity_deg;
 
     // Exact geographic poles |lat| >= 89.999999°: local horizon and meridian are undefined;
-    // only 'N' (Whole Sign 0° Aries) is defined at exact poles (`ARCHITECTURE.md` §2.4).
-    if abs_lat >= 89.999_999 && req_sys != HouseSystem::WholeSignAries {
+    // only horizon-independent systems ('N', 's', 'm') are defined at exact poles.
+    if abs_lat >= 89.999_999 && !req_sys.is_pole_defined() {
         return Err(EphemerisError::UndefinedHouseSystem {
             house_system: req_sys.code(),
             latitude_deg,
@@ -855,177 +1089,188 @@ pub fn houses_armc_with_sidereal(
     let mut effective_system = req_sys;
     let mut fallback_reason = None;
 
-    let mut cusps_deg = match req_sys.polar_category() {
-        PolarCategory::HardFail => {
-            match eval_raw_house_cusps(
-                req_sys,
-                armc_deg,
-                latitude_deg,
-                eps_rad,
-                sun_declination_deg,
-                &angles,
-            ) {
-                Ok(c) => {
-                    if !is_cusp_ring_monotonic(&c)
-                        && !(options.polar_policy == PolarPolicy::FallbackToPorphyry
-                            && req_sys == HouseSystem::PolichPage)
-                    {
-                        match options.polar_policy {
-                            PolarPolicy::FallbackToWholeSign => {
-                                effective_system = HouseSystem::WholeSign;
-                                fallback_reason = Some(format!(
-                                    "Cusp-inversion fallback from '{}' to 'W' (Whole Sign) at latitude {:.4}°",
-                                    req_sys.code(),
-                                    latitude_deg
-                                ));
-                                warnings.push(HouseWarning::PolarFallbackToWholeSign);
-                                eval_raw_house_cusps(
-                                    HouseSystem::WholeSign,
-                                    armc_deg,
-                                    latitude_deg,
-                                    eps_rad,
-                                    sun_declination_deg,
-                                    &angles,
-                                )?
-                            }
-                            PolarPolicy::FallbackToPorphyry => {
-                                effective_system = HouseSystem::Porphyry;
-                                fallback_reason = Some(format!(
-                                    "Cusp-inversion fallback from '{}' to 'O' (Porphyry) at latitude {:.4}°",
-                                    req_sys.code(),
-                                    latitude_deg
-                                ));
-                                warnings.push(HouseWarning::PolarFallbackToPorphyry);
-                                porphyry_cusps(angles.mc_deg, angles.asc_deg)
-                            }
-                            PolarPolicy::Strict => c,
-                        }
-                    } else {
-                        c
-                    }
-                }
-                Err(err) => match options.polar_policy {
-                    PolarPolicy::Strict => return Err(err),
-                    PolarPolicy::FallbackToPorphyry => {
-                        effective_system = HouseSystem::Porphyry;
-                        fallback_reason = Some(format!(
-                            "Polar fallback from '{}' to 'O' (Porphyry) at latitude {:.4}°",
-                            req_sys.code(),
-                            latitude_deg
-                        ));
-                        warnings.push(HouseWarning::PolarFallbackToPorphyry);
-                        porphyry_cusps(angles.mc_deg, angles.asc_deg)
-                    }
-                    PolarPolicy::FallbackToWholeSign => {
-                        effective_system = HouseSystem::WholeSign;
-                        fallback_reason = Some(format!(
-                            "Polar fallback from '{}' to 'W' (Whole Sign) at latitude {:.4}°",
-                            req_sys.code(),
-                            latitude_deg
-                        ));
-                        warnings.push(HouseWarning::PolarFallbackToWholeSign);
-                        eval_raw_house_cusps(
-                            HouseSystem::WholeSign,
-                            armc_deg,
-                            latitude_deg,
-                            eps_rad,
-                            sun_declination_deg,
-                            &angles,
-                        )?
-                    }
-                },
-            }
-        }
-        PolarCategory::SoftFail => {
-            if in_polar_circle {
-                warnings.push(HouseWarning::PolarUnreliable);
-            }
-            let c = eval_raw_house_cusps(
-                req_sys,
-                armc_deg,
-                latitude_deg,
-                eps_rad,
-                sun_declination_deg,
-                &angles,
-            )?;
-            let raw_asc_inverted = (asc1(armc_deg + 90.0, latitude_deg, eps_rad) - angles.mc_deg)
-                .rem_euclid(360.0)
-                >= 180.0;
-            let ring_inverted = (!is_cusp_ring_monotonic(&c)
-                && !(options.polar_policy == PolarPolicy::FallbackToPorphyry
-                    && req_sys == HouseSystem::PolichPage
-                    && !in_polar_circle))
-                || (in_polar_circle && raw_asc_inverted);
-            if ring_inverted {
-                match options.polar_policy {
-                    PolarPolicy::FallbackToWholeSign => {
-                        effective_system = HouseSystem::WholeSign;
-                        fallback_reason = Some(format!(
-                            "Polar/cusp-inversion fallback from '{}' to 'W' (Whole Sign) at latitude {:.4}°",
-                            req_sys.code(),
-                            latitude_deg
-                        ));
-                        warnings.push(HouseWarning::PolarFallbackToWholeSign);
-                        eval_raw_house_cusps(
-                            HouseSystem::WholeSign,
-                            armc_deg,
-                            latitude_deg,
-                            eps_rad,
-                            sun_declination_deg,
-                            &angles,
-                        )?
-                    }
-                    PolarPolicy::FallbackToPorphyry | PolarPolicy::Strict => c,
-                }
-            } else {
-                c
-            }
-        }
-        PolarCategory::PolarSafe => {
-            let c = eval_raw_house_cusps(
-                req_sys,
-                armc_deg,
-                latitude_deg,
-                eps_rad,
-                sun_declination_deg,
-                &angles,
-            )?;
-            if options.polar_policy == PolarPolicy::FallbackToWholeSign && !is_cusp_ring_monotonic(&c)
-            {
-                effective_system = HouseSystem::WholeSign;
-                fallback_reason = Some(format!(
-                    "Polar/cusp-inversion fallback from '{}' to 'W' (Whole Sign) at latitude {:.4}°",
-                    req_sys.code(),
-                    latitude_deg
-                ));
-                warnings.push(HouseWarning::PolarFallbackToWholeSign);
-                eval_raw_house_cusps(
-                    HouseSystem::WholeSign,
+    let is_anchor_whole_sign = matches!(
+        req_sys,
+        HouseSystem::WholeSignFromFortune
+            | HouseSystem::WholeSignFromSun
+            | HouseSystem::WholeSignFromMoon
+    );
+
+    let mut cusps_deg = if is_anchor_whole_sign {
+        let target_asc = (angles.asc_deg - sidereal_offset_deg).rem_euclid(360.0);
+        let anchor_lon = resolve_whole_sign_anchor_lon(
+            req_sys,
+            armc_deg,
+            latitude_deg,
+            obliquity_deg,
+            target_asc,
+            ctx,
+        )?;
+        whole_signs_from(anchor_lon)
+    } else {
+        match req_sys.polar_category() {
+            PolarCategory::HardFail => {
+                match eval_raw_house_cusps(
+                    req_sys,
                     armc_deg,
                     latitude_deg,
                     eps_rad,
                     sun_declination_deg,
                     &angles,
-                )?
-            } else {
-                c
+                ) {
+                    Ok(c) => {
+                        if !is_cusp_ring_monotonic(&c)
+                            && !(options.polar_policy == PolarPolicy::FallbackToPorphyry
+                                && req_sys == HouseSystem::PolichPage)
+                        {
+                            match options.polar_policy {
+                                PolarPolicy::FallbackToWholeSign => {
+                                    effective_system = HouseSystem::WholeSign;
+                                    fallback_reason = Some(format!(
+                                        "Cusp-inversion fallback from '{}' to 'W' (Whole Sign) at latitude {:.4}°",
+                                        req_sys.code(),
+                                        latitude_deg
+                                    ));
+                                    warnings.push(HouseWarning::PolarFallbackToWholeSign);
+                                    eval_raw_house_cusps(
+                                        HouseSystem::WholeSign,
+                                        armc_deg,
+                                        latitude_deg,
+                                        eps_rad,
+                                        sun_declination_deg,
+                                        &angles,
+                                    )?
+                                }
+                                PolarPolicy::FallbackToPorphyry => {
+                                    effective_system = HouseSystem::Porphyry;
+                                    fallback_reason = Some(format!(
+                                        "Cusp-inversion fallback from '{}' to 'O' (Porphyry) at latitude {:.4}°",
+                                        req_sys.code(),
+                                        latitude_deg
+                                    ));
+                                    warnings.push(HouseWarning::PolarFallbackToPorphyry);
+                                    porphyry_cusps(angles.mc_deg, angles.asc_deg)
+                                }
+                                PolarPolicy::Strict => c,
+                            }
+                        } else {
+                            c
+                        }
+                    }
+                    Err(err) => match options.polar_policy {
+                        PolarPolicy::Strict => return Err(err),
+                        PolarPolicy::FallbackToPorphyry => {
+                            effective_system = HouseSystem::Porphyry;
+                            fallback_reason = Some(format!(
+                                "Polar fallback from '{}' to 'O' (Porphyry) at latitude {:.4}°",
+                                req_sys.code(),
+                                latitude_deg
+                            ));
+                            warnings.push(HouseWarning::PolarFallbackToPorphyry);
+                            porphyry_cusps(angles.mc_deg, angles.asc_deg)
+                        }
+                        PolarPolicy::FallbackToWholeSign => {
+                            effective_system = HouseSystem::WholeSign;
+                            fallback_reason = Some(format!(
+                                "Polar fallback from '{}' to 'W' (Whole Sign) at latitude {:.4}°",
+                                req_sys.code(),
+                                latitude_deg
+                            ));
+                            warnings.push(HouseWarning::PolarFallbackToWholeSign);
+                            eval_raw_house_cusps(
+                                HouseSystem::WholeSign,
+                                armc_deg,
+                                latitude_deg,
+                                eps_rad,
+                                sun_declination_deg,
+                                &angles,
+                            )?
+                        }
+                    },
+                }
+            }
+            PolarCategory::SoftFail => {
+                if in_polar_circle {
+                    warnings.push(HouseWarning::PolarUnreliable);
+                }
+                let c = eval_raw_house_cusps(
+                    req_sys,
+                    armc_deg,
+                    latitude_deg,
+                    eps_rad,
+                    sun_declination_deg,
+                    &angles,
+                )?;
+                let raw_asc_inverted = (asc1(armc_deg + 90.0, latitude_deg, eps_rad)
+                    - angles.mc_deg)
+                    .rem_euclid(360.0)
+                    >= 180.0;
+                let ring_inverted = (!is_cusp_ring_monotonic(&c)
+                    && !(options.polar_policy == PolarPolicy::FallbackToPorphyry
+                        && req_sys == HouseSystem::PolichPage
+                        && !in_polar_circle))
+                    || (in_polar_circle && raw_asc_inverted);
+                if ring_inverted {
+                    match options.polar_policy {
+                        PolarPolicy::FallbackToWholeSign => {
+                            effective_system = HouseSystem::WholeSign;
+                            fallback_reason = Some(format!(
+                                "Polar/cusp-inversion fallback from '{}' to 'W' (Whole Sign) at latitude {:.4}°",
+                                req_sys.code(),
+                                latitude_deg
+                            ));
+                            warnings.push(HouseWarning::PolarFallbackToWholeSign);
+                            eval_raw_house_cusps(
+                                HouseSystem::WholeSign,
+                                armc_deg,
+                                latitude_deg,
+                                eps_rad,
+                                sun_declination_deg,
+                                &angles,
+                            )?
+                        }
+                        PolarPolicy::FallbackToPorphyry | PolarPolicy::Strict => c,
+                    }
+                } else {
+                    c
+                }
+            }
+            PolarCategory::PolarSafe => {
+                let c = eval_raw_house_cusps(
+                    req_sys,
+                    armc_deg,
+                    latitude_deg,
+                    eps_rad,
+                    sun_declination_deg,
+                    &angles,
+                )?;
+                if options.polar_policy == PolarPolicy::FallbackToWholeSign
+                    && !is_cusp_ring_monotonic(&c)
+                {
+                    effective_system = HouseSystem::WholeSign;
+                    fallback_reason = Some(format!(
+                        "Polar/cusp-inversion fallback from '{}' to 'W' (Whole Sign) at latitude {:.4}°",
+                        req_sys.code(),
+                        latitude_deg
+                    ));
+                    warnings.push(HouseWarning::PolarFallbackToWholeSign);
+                    eval_raw_house_cusps(
+                        HouseSystem::WholeSign,
+                        armc_deg,
+                        latitude_deg,
+                        eps_rad,
+                        sun_declination_deg,
+                        &angles,
+                    )?
+                } else {
+                    c
+                }
             }
         }
     };
 
     // Apply sidereal offset if requested
     if sidereal_offset_deg.abs() > 0.0 {
-        if effective_system == HouseSystem::WholeSign {
-            let sid_asc = (angles.asc_deg - sidereal_offset_deg).rem_euclid(360.0);
-            let base = (sid_asc / 30.0).floor() * 30.0;
-            for (i, slot) in cusps_deg.iter_mut().enumerate() {
-                *slot = (base + (i as f64) * 30.0).rem_euclid(360.0);
-            }
-        } else if effective_system != HouseSystem::WholeSignAries {
-            for slot in &mut cusps_deg {
-                *slot = (*slot - sidereal_offset_deg).rem_euclid(360.0);
-            }
-        }
         angles.asc_deg = (angles.asc_deg - sidereal_offset_deg).rem_euclid(360.0);
         angles.mc_deg = (angles.mc_deg - sidereal_offset_deg).rem_euclid(360.0);
         angles.vertex_deg = (angles.vertex_deg - sidereal_offset_deg).rem_euclid(360.0);
@@ -1035,6 +1280,14 @@ pub fn houses_armc_with_sidereal(
         angles.co_asc_munkasey_deg =
             (angles.co_asc_munkasey_deg - sidereal_offset_deg).rem_euclid(360.0);
         angles.polar_asc_deg = (angles.polar_asc_deg - sidereal_offset_deg).rem_euclid(360.0);
+
+        if effective_system == HouseSystem::WholeSign {
+            cusps_deg = whole_signs_from(angles.asc_deg);
+        } else if !effective_system.is_whole_sign_family() {
+            for slot in &mut cusps_deg {
+                *slot = (*slot - sidereal_offset_deg).rem_euclid(360.0);
+            }
+        }
     }
 
     // Compute cusp and angle speeds (deg/day) via finite difference in ARMC
@@ -1047,20 +1300,18 @@ pub fn houses_armc_with_sidereal(
         opts_no_spd.include_speed = false;
 
         if let (Ok(r_m), Ok(r_p)) = (
-            houses_armc_with_sidereal(
+            houses_armc_with_context(
                 (armc_deg - d_armc).rem_euclid(360.0),
                 latitude_deg,
                 obliquity_deg,
-                sun_declination_deg,
-                sidereal_offset_deg,
+                ctx,
                 opts_no_spd,
             ),
-            houses_armc_with_sidereal(
+            houses_armc_with_context(
                 (armc_deg + d_armc).rem_euclid(360.0),
                 latitude_deg,
                 obliquity_deg,
-                sun_declination_deg,
-                sidereal_offset_deg,
+                ctx,
                 opts_no_spd,
             ),
         ) {
@@ -1069,9 +1320,7 @@ pub fn houses_armc_with_sidereal(
                 d / (2.0 * h_days)
             };
             let mut c_spd = [0.0; 12];
-            if effective_system == HouseSystem::WholeSign
-                || effective_system == HouseSystem::WholeSignAries
-            {
+            if effective_system.is_whole_sign_family() {
                 c_spd = [0.0; 12];
             } else {
                 for i in 0..12 {
@@ -1146,6 +1395,29 @@ pub fn houses_armc_with_sidereal(
     })
 }
 
+/// Evaluates house cusps and angles directly from `armc_deg`, geographic `latitude_deg`,
+/// ecliptic `obliquity_deg`, `sun_declination_deg`, and `sidereal_offset_deg` (`ARCHITECTURE.md` §2.4).
+pub fn houses_armc_with_sidereal(
+    armc_deg: f64,
+    latitude_deg: f64,
+    obliquity_deg: f64,
+    sun_declination_deg: f64,
+    sidereal_offset_deg: f64,
+    options: HouseOptions,
+) -> Result<HousesResult, EphemerisError> {
+    houses_armc_with_context(
+        armc_deg,
+        latitude_deg,
+        obliquity_deg,
+        HouseContext {
+            sun_declination_deg: Some(sun_declination_deg),
+            sidereal_offset_deg,
+            ..HouseContext::default()
+        },
+        options,
+    )
+}
+
 /// Evaluates house cusps and angles directly from `armc_deg`, `latitude_deg`, `obliquity_deg`,
 /// and `sun_declination_deg` (Tropical).
 pub fn houses_armc(
@@ -1172,6 +1444,19 @@ pub fn calc_houses_in_moment(
     observer: Observer,
     options: HouseOptions,
 ) -> Result<HousesResult, EphemerisError> {
+    calc_houses_in_moment_with_body_opts(moment, observer, options, None)
+}
+
+/// Internal variant of [`calc_houses_in_moment`] allowing callers like `Engine::chart_snapshot`
+/// to supply the active body calculation options (`origin`, `equinox`, `nutation`, `aberration`)
+/// when resolving luminary anchors for `'f'`, `'s'`, and `'m'` so displayed bodies and whole-sign
+/// house origins always match.
+pub(crate) fn calc_houses_in_moment_with_body_opts(
+    moment: &Moment<'_>,
+    observer: Observer,
+    options: HouseOptions,
+    body_calc_opts: Option<CalcOptions>,
+) -> Result<HousesResult, EphemerisError> {
     let center = moment.center();
     let (eps_rad, gst_rad) = match options.nutation {
         NutationMode::True => (center.frame.true_eps_rad, center.gast_rad),
@@ -1179,7 +1464,17 @@ pub fn calc_houses_in_moment(
     };
     let armc_deg = (gst_rad.to_degrees() + observer.longitude_deg).rem_euclid(360.0);
 
-    let sun_dec_deg = if matches!(
+    let sidereal_offset_deg = match options.zodiac {
+        Zodiac::Tropical => 0.0,
+        Zodiac::Sidereal(model) => moment.ayanamsa(model, options.nutation)?.effective_deg,
+    };
+
+    let mut ctx = HouseContext {
+        sidereal_offset_deg,
+        ..HouseContext::default()
+    };
+
+    if matches!(
         options.system,
         HouseSystem::SunshineTreindl | HouseSystem::SunshineMakransky | HouseSystem::Apc
     ) {
@@ -1197,22 +1492,66 @@ pub fn calc_houses_in_moment(
             crate::types::BodyId::Planet(PlanetId::Sun),
             &sun_opts,
         )?;
-        sun_res.lat_deg
-    } else {
-        0.0
-    };
+        ctx.sun_declination_deg = Some(sun_res.lat_deg);
+    } else if matches!(
+        options.system,
+        HouseSystem::WholeSignFromFortune
+            | HouseSystem::WholeSignFromSun
+            | HouseSystem::WholeSignFromMoon
+    ) {
+        let body_opts = if let Some(co) = body_calc_opts {
+            CalcOptions {
+                origin: co.origin,
+                plane: Plane::Ecliptic,
+                equinox: co.equinox,
+                nutation: co.nutation,
+                aberration: co.aberration,
+                zodiac: Zodiac::Tropical,
+                include_speed: false,
+            }
+        } else {
+            CalcOptions {
+                origin: Origin::Geocentric,
+                plane: Plane::Ecliptic,
+                equinox: Equinox::OfDate,
+                nutation: options.nutation,
+                aberration: AbMode::Apparent,
+                zodiac: Zodiac::Tropical,
+                include_speed: false,
+            }
+        };
+        if matches!(
+            options.system,
+            HouseSystem::WholeSignFromSun | HouseSystem::WholeSignFromFortune
+        ) {
+            let sun_res = crate::astrometry::calc_spk_body_in_moment(
+                moment,
+                crate::types::BodyId::Planet(PlanetId::Sun),
+                &body_opts,
+            )?;
+            ctx.sun_lon_deg = Some((sun_res.lon_deg - sidereal_offset_deg).rem_euclid(360.0));
+        }
+        if matches!(
+            options.system,
+            HouseSystem::WholeSignFromMoon | HouseSystem::WholeSignFromFortune
+        ) {
+            let moon_res = crate::astrometry::calc_spk_body_in_moment(
+                moment,
+                crate::types::BodyId::Planet(PlanetId::Moon),
+                &body_opts,
+            )?;
+            ctx.moon_lon_deg = Some((moon_res.lon_deg - sidereal_offset_deg).rem_euclid(360.0));
+        }
+        if options.system == HouseSystem::WholeSignFromFortune {
+            ctx.is_day_chart = Some(sun_is_day_in_moment(moment, observer)?);
+        }
+    }
 
-    let sidereal_offset_deg = match options.zodiac {
-        Zodiac::Tropical => 0.0,
-        Zodiac::Sidereal(model) => moment.ayanamsa(model, options.nutation)?.effective_deg,
-    };
-
-    houses_armc_with_sidereal(
+    houses_armc_with_context(
         armc_deg,
         observer.latitude_deg,
         eps_rad.to_degrees(),
-        sun_dec_deg,
-        sidereal_offset_deg,
+        ctx,
         options,
     )
 }
@@ -1225,6 +1564,15 @@ pub fn calc_houses(
     observer: Observer,
     options: HouseOptions,
 ) -> Result<HousesResult, EphemerisError> {
+    if observer.latitude_deg.abs() >= 89.999_999 && !options.system.is_pole_defined() {
+        return Err(EphemerisError::UndefinedHouseSystem {
+            house_system: options.system.code(),
+            latitude_deg: observer.latitude_deg,
+            reason: "Geographic pole (|latitude| == 90°): local horizon and meridian are undefined"
+                .to_owned(),
+        });
+    }
+
     let (ut1, tt, _, _) = time_table.resolve_scales(input, Some(observer));
     let jd_tt = tt.jd_f64();
 
@@ -1238,8 +1586,20 @@ pub fn calc_houses(
     };
     let armc_deg = (gst_rad.to_degrees() + observer.longitude_deg).rem_euclid(360.0);
 
-    // Solar declination (only needed for Sunshine I/i and APC Y, or cheap from Moment)
-    let sun_dec_deg = if matches!(
+    let sidereal_offset_deg = match options.zodiac {
+        Zodiac::Tropical => 0.0,
+        Zodiac::Sidereal(model) => {
+            eval_ayanamsa(spk, model, jd_tt, options.nutation)?.effective_deg
+        }
+    };
+
+    let mut ctx = HouseContext {
+        sidereal_offset_deg,
+        ..HouseContext::default()
+    };
+
+    // Solar declination (Sunshine I/i, APC Y) or luminary longitudes (Whole Sign f/s/m)
+    if matches!(
         options.system,
         HouseSystem::SunshineTreindl | HouseSystem::SunshineMakransky | HouseSystem::Apc
     ) {
@@ -1258,24 +1618,55 @@ pub fn calc_houses(
             crate::types::BodyId::Planet(PlanetId::Sun),
             &sun_opts,
         )?;
-        sun_res.lat_deg
-    } else {
-        0.0
-    };
-
-    let sidereal_offset_deg = match options.zodiac {
-        Zodiac::Tropical => 0.0,
-        Zodiac::Sidereal(model) => {
-            eval_ayanamsa(spk, model, jd_tt, options.nutation)?.effective_deg
+        ctx.sun_declination_deg = Some(sun_res.lat_deg);
+    } else if matches!(
+        options.system,
+        HouseSystem::WholeSignFromFortune
+            | HouseSystem::WholeSignFromSun
+            | HouseSystem::WholeSignFromMoon
+    ) {
+        let m = crate::moment::Moment::new(spk, time_table, input, Some(observer))?;
+        let body_opts = CalcOptions {
+            origin: Origin::Geocentric,
+            plane: Plane::Ecliptic,
+            equinox: Equinox::OfDate,
+            nutation: options.nutation,
+            aberration: AbMode::Apparent,
+            zodiac: Zodiac::Tropical,
+            include_speed: false,
+        };
+        if matches!(
+            options.system,
+            HouseSystem::WholeSignFromSun | HouseSystem::WholeSignFromFortune
+        ) {
+            let sun_res = crate::astrometry::calc_spk_body_in_moment(
+                &m,
+                crate::types::BodyId::Planet(PlanetId::Sun),
+                &body_opts,
+            )?;
+            ctx.sun_lon_deg = Some((sun_res.lon_deg - sidereal_offset_deg).rem_euclid(360.0));
         }
-    };
+        if matches!(
+            options.system,
+            HouseSystem::WholeSignFromMoon | HouseSystem::WholeSignFromFortune
+        ) {
+            let moon_res = crate::astrometry::calc_spk_body_in_moment(
+                &m,
+                crate::types::BodyId::Planet(PlanetId::Moon),
+                &body_opts,
+            )?;
+            ctx.moon_lon_deg = Some((moon_res.lon_deg - sidereal_offset_deg).rem_euclid(360.0));
+        }
+        if options.system == HouseSystem::WholeSignFromFortune {
+            ctx.is_day_chart = Some(sun_is_day_in_moment(&m, observer)?);
+        }
+    }
 
-    houses_armc_with_sidereal(
+    houses_armc_with_context(
         armc_deg,
         observer.latitude_deg,
         eps_rad.to_degrees(),
-        sun_dec_deg,
-        sidereal_offset_deg,
+        ctx,
         options,
     )
 }
@@ -1563,6 +1954,80 @@ pub fn house_pos(
             let uz_hz = crate::frame::vec_dot(&u_eq, &zenith);
             let theta_deg = (-uz_hz).atan2(ue).to_degrees().rem_euclid(360.0);
             Ok(wrap_house(1.0 + theta_deg / 30.0))
+        }
+        HouseSystem::SavardA => {
+            // 3D mundane house position on the prime vertical: project the body's equatorial
+            // vector into the (East, Zenith) prime-vertical plane and interpolate linearly in
+            // prime-vertical altitude across the 12 Savard-A prime-vertical cusp angles
+            // (matching Swiss Ephemeris 2.10.03 `swe_house_pos` for `'J'`).
+            let r_rad = armc.to_radians();
+            let east = [-r_rad.sin(), r_rad.cos(), 0.0];
+            let zenith = [
+                phi_rad.cos() * r_rad.cos(),
+                phi_rad.cos() * r_rad.sin(),
+                phi_rad.sin(),
+            ];
+            let u_eq = [ux, uy, uz];
+            let ue = crate::frame::vec_dot(&u_eq, &east);
+            let uz_hz = crate::frame::vec_dot(&u_eq, &zenith);
+            let tau = std::f64::consts::TAU;
+            let pi = std::f64::consts::PI;
+            let half_pi = std::f64::consts::FRAC_PI_2;
+            let theta = (-uz_hz).atan2(ue).rem_euclid(tau);
+            let reached = |thirds: f64| -> f64 {
+                if latitude_deg.abs() < 1.0e-6 {
+                    (thirds / 3.0).asin()
+                } else {
+                    ((phi_rad * thirds / 3.0).sin() / phi_rad.sin())
+                        .clamp(-1.0, 1.0)
+                        .asin()
+                }
+            };
+            let a1 = reached(1.0);
+            let a2 = reached(2.0);
+            let pv_cusps = [
+                0.0,
+                a1,
+                a2,
+                half_pi,
+                pi - a2,
+                pi - a1,
+                pi,
+                pi + a1,
+                pi + a2,
+                1.5 * pi,
+                tau - a2,
+                tau - a1,
+                tau,
+            ];
+            // Snap sub-picoradian boundary roundoff onto exact prime-vertical cusp angles
+            // so a point on Cusp 1 (theta ~ TAU - 1e-16) yields 1.0 instead of 12.999999999999998.
+            let mut snapped_theta = theta;
+            if (tau - snapped_theta).abs() <= 1.0e-12 {
+                snapped_theta = 0.0;
+            } else {
+                for &boundary in &pv_cusps[..12] {
+                    if (snapped_theta - boundary).abs() <= 1.0e-12 {
+                        snapped_theta = boundary;
+                        break;
+                    }
+                }
+            }
+            let mut pos = 1.0;
+            for i in 0..12 {
+                let start = pv_cusps.get(i).copied().unwrap_or(0.0);
+                let end = pv_cusps.get(i + 1).copied().unwrap_or(tau);
+                if snapped_theta >= start && snapped_theta < end {
+                    let span = (end - start).max(1.0e-15);
+                    pos = 1.0 + (i as f64) + (snapped_theta - start) / span;
+                    break;
+                }
+            }
+            let rounded = pos.round();
+            if (pos - rounded).abs() <= 1.0e-12 {
+                pos = rounded;
+            }
+            Ok(wrap_house(pos))
         }
         HouseSystem::Azimuthal => {
             let r_rad = armc.to_radians();

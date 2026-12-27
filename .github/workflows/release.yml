@@ -152,7 +152,7 @@ jobs:
         if: env.NPM_TOKEN != ''
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: npm publish npm-dist/lxephemeris-*.tgz --access public
+        run: npm publish ./npm-dist/lxephemeris-*.tgz --access public
 
   publish-pypi:
     name: Publish to PyPI

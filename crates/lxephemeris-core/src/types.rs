@@ -1,4 +1,4 @@
-//! Domain types, `BodyId` namespaces, `CalcOptions`, `HouseSystem` (23 codes),
+//! Domain types, `BodyId` namespaces, `CalcOptions`, `HouseSystem` (27 codes),
 //! `AyanamsaModel` (12 codes), and the 68 minor bodies registry (`REVIEW_AND_SPEC_ASTRA.md`).
 
 use crate::error::EphemerisError;
@@ -887,7 +887,7 @@ pub enum HouseWarning {
     NearPoleBoundary,
 }
 
-/// All 23 case-sensitive house systems in `astra` (`REVIEW_AND_SPEC_ASTRA.md` §7).
+/// All 27 case-sensitive house systems (`REVIEW_AND_SPEC_ASTRA.md` §7 + Savard-A & anchor Whole Sign).
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum HouseSystem {
@@ -938,11 +938,19 @@ pub enum HouseSystem {
     Apc,
     /// `H` — Azimuthal / Horizontal (`polar_safe`)
     Azimuthal,
+    /// `J` — Savard-A (Albategnius prime-vertical declination trisection) (`soft_fail`)
+    SavardA,
+    /// `f` — Whole Sign counted from the Lot of Fortune (reversed by night) (`polar_safe`)
+    WholeSignFromFortune,
+    /// `s` — Whole Sign counted from the Sun (Surya Lagna) (`polar_safe`)
+    WholeSignFromSun,
+    /// `m` — Whole Sign counted from the Moon (Chandra Lagna) (`polar_safe`)
+    WholeSignFromMoon,
 }
 
 impl HouseSystem {
-    /// All 23 case-sensitive house systems in `astra` registry order.
-    pub const ALL: [Self; 23] = [
+    /// All 27 case-sensitive house systems in canonical registry order.
+    pub const ALL: [Self; 27] = [
         Self::Placidus,
         Self::Koch,
         Self::Porphyry,
@@ -966,6 +974,10 @@ impl HouseSystem {
         Self::EqualFromMc,
         Self::Apc,
         Self::Azimuthal,
+        Self::SavardA,
+        Self::WholeSignFromFortune,
+        Self::WholeSignFromSun,
+        Self::WholeSignFromMoon,
     ];
 
     /// Parses a single case-sensitive character code into a [`HouseSystem`].
@@ -994,6 +1006,10 @@ impl HouseSystem {
             'D' => Ok(Self::EqualFromMc),
             'Y' => Ok(Self::Apc),
             'H' => Ok(Self::Azimuthal),
+            'J' => Ok(Self::SavardA),
+            'f' => Ok(Self::WholeSignFromFortune),
+            's' => Ok(Self::WholeSignFromSun),
+            'm' => Ok(Self::WholeSignFromMoon),
             other => Err(EphemerisError::UnsupportedModel {
                 model: format!("HouseSystem({other})"),
             }),
@@ -1027,10 +1043,14 @@ impl HouseSystem {
             Self::EqualFromMc => 'D',
             Self::Apc => 'Y',
             Self::Azimuthal => 'H',
+            Self::SavardA => 'J',
+            Self::WholeSignFromFortune => 'f',
+            Self::WholeSignFromSun => 's',
+            Self::WholeSignFromMoon => 'm',
         }
     }
 
-    /// Exact human-readable name from `astra`.
+    /// Exact human-readable name.
     #[must_use]
     pub const fn astra_name(self) -> &'static str {
         match self {
@@ -1057,10 +1077,14 @@ impl HouseSystem {
             Self::EqualFromMc => "Equal (from MC)",
             Self::Apc => "APC (Apparent Pole)",
             Self::Azimuthal => "Azimuthal / Horizontal",
+            Self::SavardA => "Savard-A",
+            Self::WholeSignFromFortune => "Whole Sign (from the Lot of Fortune)",
+            Self::WholeSignFromSun => "Whole Sign (from the Sun)",
+            Self::WholeSignFromMoon => "Whole Sign (from the Moon)",
         }
     }
 
-    /// Returns the polar behavior classification from `REVIEW_AND_SPEC_ASTRA.md` §7.
+    /// Returns the polar behavior classification.
     #[must_use]
     pub const fn polar_category(self) -> PolarCategory {
         match self {
@@ -1071,7 +1095,8 @@ impl HouseSystem {
             | Self::PolichPage
             | Self::PullenSinusoidalDelta
             | Self::SunshineTreindl
-            | Self::Apc => PolarCategory::SoftFail,
+            | Self::Apc
+            | Self::SavardA => PolarCategory::SoftFail,
             Self::Porphyry
             | Self::EqualFromAsc
             | Self::WholeSign
@@ -1084,8 +1109,43 @@ impl HouseSystem {
             | Self::WholeSignAries
             | Self::Sripati
             | Self::EqualFromMc
-            | Self::Azimuthal => PolarCategory::PolarSafe,
+            | Self::Azimuthal
+            | Self::WholeSignFromFortune
+            | Self::WholeSignFromSun
+            | Self::WholeSignFromMoon => PolarCategory::PolarSafe,
         }
+    }
+
+    /// Returns `true` if cusps are snapped to 30° whole-sign boundaries (`W`, `N`, `f`, `s`, `m`).
+    #[must_use]
+    pub const fn is_whole_sign_family(self) -> bool {
+        matches!(
+            self,
+            Self::WholeSign
+                | Self::WholeSignAries
+                | Self::WholeSignFromFortune
+                | Self::WholeSignFromSun
+                | Self::WholeSignFromMoon
+        )
+    }
+
+    /// Returns `true` if the house cusps remain defined even at exact geographic poles ($|\phi| = 90^\circ$),
+    /// because they do not depend on the local horizon or Ascendant (`N`, `s`, `m`).
+    #[must_use]
+    pub const fn is_pole_defined(self) -> bool {
+        matches!(
+            self,
+            Self::WholeSignAries | Self::WholeSignFromSun | Self::WholeSignFromMoon
+        )
+    }
+
+    /// Returns `true` if evaluating cusps requires planetary longitudes (Sun/Moon/Lot of Fortune: `f`, `s`, `m`).
+    #[must_use]
+    pub const fn requires_body_positions(self) -> bool {
+        matches!(
+            self,
+            Self::WholeSignFromFortune | Self::WholeSignFromSun | Self::WholeSignFromMoon
+        )
     }
 }
 

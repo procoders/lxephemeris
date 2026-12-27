@@ -991,6 +991,9 @@ fn test_bug_immunity_03_swe_house_pos_circumpolar_never_zero() {
     let engine = load_full_engine();
     let adapter = SweAdapter::new(engine);
     for hs in HouseSystem::ALL {
+        if hs.requires_body_positions() {
+            continue;
+        }
         let hchar = hs.code();
         for &lat in &[68.0, 78.2232, -77.8463, 85.0] {
             for &ecl_lat in &[-65.0, -30.0, 0.0, 30.0, 65.0] {
@@ -1127,12 +1130,16 @@ fn test_bug_immunity_07_swe_polar_house_cusp_monotonicity_23() {
     ));
 
     for hs in HouseSystem::ALL {
-        let res = houses_armc_with_sidereal(
+        let res = lxephemeris_core::houses_armc_with_context(
             armc,
             lat_svalbard,
             eps,
-            15.0,
-            0.0,
+            lxephemeris_core::HouseContext {
+                sun_declination_deg: Some(15.0),
+                sun_lon_deg: Some(120.0),
+                moon_lon_deg: Some(250.0),
+                ..lxephemeris_core::HouseContext::default()
+            },
             HouseOptions {
                 system: hs,
                 polar_policy: PolarPolicy::FallbackToWholeSign,
@@ -1141,7 +1148,7 @@ fn test_bug_immunity_07_swe_polar_house_cusp_monotonicity_23() {
                 include_speed: false,
             },
         )
-        .expect("FallbackToWholeSign must succeed for all 23 systems");
+        .expect("FallbackToWholeSign must succeed for all 27 systems");
         assert!(
             is_cusp_ring_monotonic(&res.cusps_deg),
             "SWE-07: Non-monotonic cusps for {:?} at Svalbard: {:?}",

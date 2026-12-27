@@ -11,13 +11,13 @@ use lxephemeris_core::{
     aspect_definitions as core_aspect_definitions, azalt as core_azalt, body_display_name,
     calc_shodashavarga as core_calc_shodashavarga, calc_varga as core_calc_varga,
     find_star_by_name_or_bayer, gauquelin_sectors as core_gauquelin_sectors,
-    house_of_lon as core_house_of_lon, houses_armc_with_sidereal, julday as core_julday,
+    house_of_lon as core_house_of_lon, houses_armc_with_context, julday as core_julday,
     list_stars as core_list_stars, map_zodiac_placement as core_map_zodiac_placement,
     revjul as core_revjul, star_info as core_star_info, AbMode, AspectPreset, AtmosphereParams,
     AyanamsaModel, AyanamsaValue, BodyId, CalcOptions, CalcResult, CalendarKind,
     DeclinationExtremumEvent, DeclinationExtremumKind, DeltaTInfo, DiscMode, EclNutInfo,
     EclipseOptions, Engine, EngineConfig, EphemerisError, Equinox, HeliacalOptions, HeliacalResult,
-    HipId, HorizontalCoords, HouseOptions, HouseSystem, HousesResult, HypotheticalId,
+    HipId, HorizontalCoords, HouseContext, HouseOptions, HouseSystem, HousesResult, HypotheticalId,
     LongitudeCrossingEvent, LunarEclipseInfo, LunarOccultationInfo as CoreLunarOccultationInfo,
     LunarPhaseEvent, LunarPhaseKind, LunarPhaseSummary, LunarPointId, MpcNumber,
     NodesApsidesResult, NutationMode, Observer, OccultationKind, Origin, ParanEvent, ParanOptions,
@@ -4930,7 +4930,7 @@ impl PySweAdapter {
     }
 
     /// Evaluates 12 house cusps and 8 chart angles directly from `(armc_deg, lat_deg, eps_deg, hsys)`.
-    #[pyo3(signature = (armc_deg=None, lat_deg=None, eps_deg=None, hsys=None, ascmc9=None, *, armc=None, lat=None, eps=None, sun_decl_deg=None))]
+    #[pyo3(signature = (armc_deg=None, lat_deg=None, eps_deg=None, hsys=None, ascmc9=None, *, armc=None, lat=None, eps=None, sun_decl_deg=None, ayanamsa_deg=None, anchor_lon_deg=None, sun_lon_deg=None, moon_lon_deg=None, is_day_chart=None))]
     #[allow(clippy::too_many_arguments)]
     pub fn houses_armc(
         &self,
@@ -4944,6 +4944,11 @@ impl PySweAdapter {
         lat: Option<f64>,
         eps: Option<f64>,
         sun_decl_deg: Option<f64>,
+        ayanamsa_deg: Option<f64>,
+        anchor_lon_deg: Option<f64>,
+        sun_lon_deg: Option<f64>,
+        moon_lon_deg: Option<f64>,
+        is_day_chart: Option<bool>,
     ) -> PyResult<([f64; 12], [f64; 8])> {
         let ar = armc_deg.or(armc).ok_or_else(|| {
             PyValueError::new_err("houses_armc missing required argument 'armc' / 'armc_deg'")
@@ -4956,6 +4961,15 @@ impl PySweAdapter {
         })?;
         let ch = extract_hsys_char(hsys)?;
         let decl_opt = ascmc9.or(sun_decl_deg);
+        let sid_off = ayanamsa_deg.unwrap_or(0.0);
+        let ctx = HouseContext {
+            sun_declination_deg: decl_opt,
+            sidereal_offset_deg: sid_off,
+            anchor_lon_deg,
+            sun_lon_deg,
+            moon_lon_deg,
+            is_day_chart,
+        };
         let effective_ch = if decl_opt.is_none() && ch == 'I' {
             'O'
         } else {
@@ -4967,9 +4981,10 @@ impl PySweAdapter {
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))?
             .clone();
         py.allow_threads(move || {
-            let (cusps, ascmc) = adapter.houses_armc_ex(ar, la, ep, effective_ch, decl_opt)?;
+            let (cusps, ascmc) =
+                adapter.houses_armc_with_context(ar, la, ep, effective_ch, decl_opt, ctx)?;
             if la.abs() > 60.0 {
-                Ok(fix_polar_houses(effective_ch, cusps, ascmc, la, ep, 0.0))
+                Ok(fix_polar_houses(effective_ch, cusps, ascmc, la, ep, sid_off))
             } else if effective_ch == 'W' && ((ascmc[0].rem_euclid(30.0)) - 30.0).abs() < 1e-11 {
                 Ok((reconstruct_whole_sign(ascmc[0]), ascmc))
             } else {
@@ -6008,7 +6023,7 @@ pub fn aspect_definitions(py: Python<'_>, preset: &str) -> PyResult<PyObject> {
 
 /// Evaluates house cusps and chart angles directly from `armc_deg`, `eps_true_deg`, and `latitude_deg`.
 #[pyfunction]
-#[pyo3(signature = (armc_deg, eps_true_deg, latitude_deg, system=None, polar_policy="strict", ayanamsa_deg=0.0, sun_decl_deg=0.0, include_speed=true))]
+#[pyo3(signature = (armc_deg, eps_true_deg, latitude_deg, system=None, polar_policy="strict", ayanamsa_deg=0.0, sun_decl_deg=0.0, include_speed=true, anchor_lon_deg=None, sun_lon_deg=None, moon_lon_deg=None, is_day_chart=None))]
 #[allow(clippy::too_many_arguments)]
 pub fn houses_armc(
     armc_deg: f64,
@@ -6019,6 +6034,10 @@ pub fn houses_armc(
     ayanamsa_deg: f64,
     sun_decl_deg: f64,
     include_speed: bool,
+    anchor_lon_deg: Option<f64>,
+    sun_lon_deg: Option<f64>,
+    moon_lon_deg: Option<f64>,
+    is_day_chart: Option<bool>,
 ) -> PyResult<PyHouseResult> {
     let ch = extract_hsys_char(system)?;
     let sys = HouseSystem::from_code(ch).map_err(ephemeris_err_to_pyerr)?;
@@ -6030,15 +6049,16 @@ pub fn houses_armc(
         nutation: NutationMode::True,
         include_speed,
     };
-    let res = houses_armc_with_sidereal(
-        armc_deg,
-        latitude_deg,
-        eps_true_deg,
-        sun_decl_deg,
-        ayanamsa_deg,
-        opts,
-    )
-    .map_err(ephemeris_err_to_pyerr)?;
+    let ctx = HouseContext {
+        sun_declination_deg: Some(sun_decl_deg),
+        sidereal_offset_deg: ayanamsa_deg,
+        anchor_lon_deg,
+        sun_lon_deg,
+        moon_lon_deg,
+        is_day_chart,
+    };
+    let res = houses_armc_with_context(armc_deg, latitude_deg, eps_true_deg, ctx, opts)
+        .map_err(ephemeris_err_to_pyerr)?;
     Ok(PyHouseResult::from(res))
 }
 

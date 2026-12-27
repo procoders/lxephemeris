@@ -1655,6 +1655,12 @@ class SweAdapter:
         eps_deg: float,
         hsys: Union[str, bytes] = "P",
         sun_decl_deg: Optional[float] = None,
+        *,
+        ayanamsa_deg: Optional[float] = None,
+        anchor_lon_deg: Optional[float] = None,
+        sun_lon_deg: Optional[float] = None,
+        moon_lon_deg: Optional[float] = None,
+        is_day_chart: Optional[bool] = None,
     ) -> tuple[list[float], list[float]]: ...
     def time_equ(self, jd_ut: float) -> float: ...
     def azalt(
@@ -1744,6 +1750,10 @@ def houses_armc(
     ayanamsa_deg: float = 0.0,
     sun_decl_deg: float = 0.0,
     include_speed: bool = True,
+    anchor_lon_deg: Optional[float] = None,
+    sun_lon_deg: Optional[float] = None,
+    moon_lon_deg: Optional[float] = None,
+    is_day_chart: Optional[bool] = None,
 ) -> HouseResult: ...
 def house_of_lon(lon_deg: float, cusps_deg: list[float], eps_deg: float = 1e-9) -> int: ...
 def star_info(name_or_bayer: str) -> StarMetadata: ...

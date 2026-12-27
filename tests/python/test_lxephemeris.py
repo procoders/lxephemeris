@@ -1351,6 +1351,100 @@ class TestLxEphemerisPy(unittest.TestCase):
         for b in sid_snap.bodies:
             self.assertEqual(int(b.house_pos_3d), b.house_number)
 
+    def test_house_systems_27_savard_and_whole_sign_anchors(self):
+        import json
+
+        # Capabilities report all 27 house systems
+        caps = json.loads(self.kernel_engine.capabilities_json())
+        self.assertEqual(len(caps["house_systems"]), 27)
+        for code in ("J", "f", "s", "m"):
+            self.assertIn(code, caps["house_systems"])
+
+        # Savard-A ('J') against 5 Swiss Ephemeris 2.10.03 reference vectors
+        savard_refs = {
+            (10.0, 50.0): [143.9000999, 161.2401223, 57.2023776, 93.4441762],
+            (123.4, -33.9): [253.7577651, 273.0332092, 159.3586742, 193.3900222],
+            (200.0, 5.0): [305.5824394, 329.0445870, 248.3096576, 268.5223940],
+            (300.0, 64.0): [109.4077801, 113.8271296, 303.7277414, 319.7406517],
+            (45.0, 0.0): [152.5007920, 176.5240918, 92.9269414, 113.6620700],
+        }
+        swe = lxephemeris.SweAdapter(self.kernel_engine)
+        swe.set_polar_policy("strict")
+        self.assertEqual(swe.house_name("J"), "Savard-A")
+        self.assertEqual(swe.house_name("f"), "Whole Sign (from the Lot of Fortune)")
+        self.assertEqual(swe.house_name("s"), "Whole Sign (from the Sun)")
+        self.assertEqual(swe.house_name("m"), "Whole Sign (from the Moon)")
+
+        for (armc, lat), expected in savard_refs.items():
+            h = lxephemeris.houses_armc(armc, 23.44, lat, "J")
+            actual = [h.cusps_deg[1], h.cusps_deg[2], h.cusps_deg[10], h.cusps_deg[11]]
+            for a, e in zip(actual, expected):
+                self.assertAlmostEqual(a, e, delta=1e-6)
+            sc, _ = swe.houses_armc(armc, lat, 23.44, "J")
+            for a, e in zip([sc[1], sc[2], sc[10], sc[11]], expected):
+                self.assertAlmostEqual(a, e, delta=1e-6)
+
+        # Savard-A 3D mundane house_pos matches Swiss Ephemeris 2.10.03
+        for lon, beta, exp in (
+            (142.0, 0.0, 1.8959991600671033),
+            (142.0, 5.0, 1.733730336762053),
+            (142.0, -5.0, 2.0341338674508385),
+        ):
+            self.assertAlmostEqual(
+                swe.house_pos(10.0, 50.0, 23.44, [lon, beta], "J"), exp, delta=1e-12
+            )
+
+        # Savard-A polar inversion matches Swiss Ephemeris 2.10.03 in SweAdapter
+        pol_c, pol_a = swe.houses_armc(270.0, 78.22, 23.44, "J")
+        self.assertAlmostEqual(pol_a[1], 90.0, delta=1e-9)
+        self.assertAlmostEqual(pol_c[9], 90.0, delta=1e-9)
+        self.assertAlmostEqual(pol_c[3], 270.0, delta=1e-9)
+
+        # Whole sign from Fortune ('f'), Sun ('s'), Moon ('m') — day, night, true_citra
+        jd_day = lxephemeris.julday(1990, 6, 15, 12.5, "gregorian")
+        jd_night = lxephemeris.julday(1990, 6, 15, 21.0, "gregorian")
+        for jd, is_day in ((jd_day, True), (jd_night, False)):
+            sun = self.kernel_engine.calc("Sun", jd, 0.0, "UT1")
+            moon = self.kernel_engine.calc("Moon", jd, 0.0, "UT1")
+            hs = self.kernel_engine.houses(jd, 50.0755, 14.4378, "s", 0.0, "UT1")
+            hm = self.kernel_engine.houses(jd, 50.0755, 14.4378, "m", 0.0, "UT1")
+            hf = self.kernel_engine.houses(jd, 50.0755, 14.4378, "f", 0.0, "UT1")
+            self.assertEqual(lxephemeris.house_of_lon(sun.lon_deg, hs.cusps_deg), 1)
+            self.assertEqual(lxephemeris.house_of_lon(moon.lon_deg, hm.cusps_deg), 1)
+            fortune = (
+                hf.asc_deg + (moon.lon_deg - sun.lon_deg if is_day else sun.lon_deg - moon.lon_deg)
+            ) % 360.0
+            self.assertEqual(lxephemeris.house_of_lon(fortune, hf.cusps_deg), 1)
+            self.assertEqual(hs.cusp_speeds_deg_day, [0.0] * 12)
+
+        # SweAdapter true_citra whole-sign boundary check
+        swe.set_sid_mode(swe.SIDM_TRUE_CITRA)
+        sun_tc, _ = swe.calc_ut(jd_day, swe.SUN, swe.FLG_SWIEPH | swe.FLG_SIDEREAL)
+        cusps_s_tc, _ = swe.houses_ex(jd_day, 50.0755, 14.4378, "s", swe.FLG_SIDEREAL)
+        self.assertEqual(cusps_s_tc[0], math.floor(sun_tc[0] / 30.0) * 30.0)
+
+        # houses_armc with anchor_lon_deg and missing-anchor error
+        comp_f = lxephemeris.houses_armc(10.0, 23.44, 50.0, "f", anchor_lon_deg=137.5)
+        self.assertEqual(comp_f.cusps_deg[0], 120.0)
+        swe_comp_f, _ = swe.houses_armc(10.0, 50.0, 23.44, "f", anchor_lon_deg=215.0)
+        self.assertEqual(swe_comp_f[0], 210.0)
+        with self.assertRaises(lxephemeris.LxEphemerisError):
+            lxephemeris.houses_armc(10.0, 23.44, 50.0, "f")
+
+        # Exact pole: 's'/'m' succeed, 'f'/'J' fail
+        self.assertEqual(len(self.kernel_engine.houses(jd_day, 90.0, 0.0, "s", 0.0, "UT1").cusps_deg), 12)
+        self.assertEqual(len(self.kernel_engine.houses(jd_day, -90.0, 0.0, "m", 0.0, "UT1").cusps_deg), 12)
+        with self.assertRaises(lxephemeris.PolarSingularityError):
+            self.kernel_engine.houses(jd_day, 90.0, 0.0, "f", 0.0, "UT1")
+        with self.assertRaises(lxephemeris.PolarSingularityError):
+            self.kernel_engine.houses(jd_day, 90.0, 0.0, "J", 0.0, "UT1")
+
+        # house_of_lon skips zero-width houses without discarding narrow real houses
+        zero_w_cusps = [0.0, 30.0, 60.0, 90.0, 120.0, 120.0, 180.0, 210.0, 240.0, 270.0, 300.0, 330.0]
+        self.assertEqual(lxephemeris.house_of_lon(120.0, zero_w_cusps), 6)
+        narrow_c = lxephemeris.houses_armc(340.82, 23.44, 69.65, "L", include_speed=False).cusps_deg
+        self.assertEqual(lxephemeris.house_of_lon(narrow_c[1] - 0.009, narrow_c, 0.01), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

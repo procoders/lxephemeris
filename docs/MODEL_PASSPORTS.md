@@ -405,7 +405,7 @@ Given evaluation epoch $t$ ($\text{JD}_{\text{TT}}$):
 
 ---
 
-## 5. The 23 House Systems, 8 Chart Angles, and 36 Gauquelin Sectors (`HouseSystem`)
+## 5. The 27 House Systems, 8 Chart Angles, and 36 Gauquelin Sectors (`HouseSystem`)
 
 ### 5.1 Fundamental Spherical-Trigonometric Conventions & Inputs
 
@@ -675,9 +675,33 @@ For quadrant systems, Cusp $1 = \text{ASC}$, Cusp $10 = \text{MC}$, Cusp $7 = \t
   - **Bug Fix vs `jayeshmepani/jpl-ephemeris`**: JME's `horizontal_cusp` omits $\operatorname{sgn}(\phi)$ on $\mathbf{n}_{\text{north}}$, causing Southern Hemisphere cusps $11, 12$ and $2, 3$ to swap across the Prime Vertical. Including $\operatorname{sgn}(\phi)$ makes `'H'` match L3 to `0.000000"` in both hemispheres.
 - **Polar Behavior (`polar_safe`)**: Defined for all $|\phi| < 90^\circ$.
 
+#### 24. Savard-A (`'J'`, `HouseSystem::SavardA`)
+- **Classification**: Space-based quadrant system — John J. G. Savard's interpretation of Albategnius (*al-Battani*), matching Swiss Ephemeris `'J'`.
+- **Equations**: On the prime vertical (from East point $\mathbf{e}$ to Zenith $\mathbf{z}$), declination runs from $0$ to $\phi$. For $k \in \{1, 2\}$, compute the altitude on the prime vertical where declination equals $\frac{k}{3}\phi$:
+  $$\alpha_k = \begin{cases} \arcsin(k/3) & \text{if } |\phi| < 10^{-6\circ} \\[4pt] \arcsin\!\left(\dfrac{\sin(k\phi / 3)}{\sin\phi}\right) & \text{otherwise} \end{cases}$$
+  Form prime-vertical division vectors $\mathbf{p}(\alpha) = \cos\alpha\,\mathbf{e} + \sin\alpha\,\mathbf{z}$ and project via great circles through the North/South horizon points $\mathbf{n} = \mathbf{z} \times \mathbf{e}$ onto the ecliptic:
+  $$C_{12} = \operatorname{proj}(\alpha_1), \quad C_{11} = \operatorname{proj}(\alpha_2), \quad C_9 = \operatorname{proj}(\pi - \alpha_2), \quad C_8 = \operatorname{proj}(\pi - \alpha_1)$$
+  with $C_1 = \text{ASC}$, $C_4 = \text{IC}$, $C_7 = \text{DSC}$, $C_{10} = \text{MC}$, and $C_2 = C_8 + 180^\circ$, $C_3 = C_9 + 180^\circ$, $C_5 = C_{11} + 180^\circ$, $C_6 = C_{12} + 180^\circ$ ($\bmod\, 360^\circ$).
+- **Polar Behavior (`soft_fail`)**: Defined for all $|\phi| < 90^\circ$; cusps can invert inside the polar circle ($|\phi| \ge 90^\circ - \varepsilon$).
+
+#### 25. Whole Sign from the Lot of Fortune (`'f'`, `HouseSystem::WholeSignFromFortune`)
+- **Classification**: Hellenistic whole-sign places counted from the Lot of Fortune (*Tyche*). Lowercase `'f'` (`'F'` is Carter Poli-Equatorial).
+- **Equations**: Let $\lambda_{\text{Fortune}} = (\text{ASC} + \lambda_{\text{Moon}} - \lambda_{\text{Sun}}) \bmod 360^\circ$ when the Sun is on or above the true geometric horizon ($h_\odot \ge 0^\circ$, airless, no refraction), and $(\text{ASC} + \lambda_{\text{Sun}} - \lambda_{\text{Moon}}) \bmod 360^\circ$ by night, evaluated in the target zodiac. Let $b = 30^\circ \lfloor \lambda_{\text{Fortune}} / 30^\circ \rfloor$. Then $C_k = (b + 30^\circ(k - 1)) \bmod 360^\circ$.
+- **Polar Behavior (`polar_safe`)**: Defined for all $|\phi| < 90^\circ$.
+
+#### 26. Whole Sign from the Sun (`'s'`, `HouseSystem::WholeSignFromSun`)
+- **Classification**: Whole-sign places counted from the Sun (*Surya Lagna* / solar chart without birth time). Lowercase `'s'` (`'S'` is Sripati).
+- **Equations**: Let $b = 30^\circ \lfloor \lambda_{\text{Sun}} / 30^\circ \rfloor$ in the target zodiac; $C_k = (b + 30^\circ(k - 1)) \bmod 360^\circ$.
+- **Polar Behavior (`polar_safe`)**: Defined for all $|\phi| \le 90^\circ$ (including exact geographic poles).
+
+#### 27. Whole Sign from the Moon (`'m'`, `HouseSystem::WholeSignFromMoon`)
+- **Classification**: Whole-sign places counted from the Moon (*Chandra Lagna*). Lowercase `'m'` (`'M'` is Morinus).
+- **Equations**: Let $b = 30^\circ \lfloor \lambda_{\text{Moon}} / 30^\circ \rfloor$ in the target zodiac; $C_k = (b + 30^\circ(k - 1)) \bmod 360^\circ$.
+- **Polar Behavior (`polar_safe`)**: Defined for all $|\phi| \le 90^\circ$ (including exact geographic poles).
+
 ---
 
-### 5.4 Summary of High-Latitude Behavior across All 23 Systems
+### 5.4 Summary of High-Latitude Behavior across All 27 Systems
 
 | Code | Enum Variant | Name | Polar Class | Behavior for $\|\phi\| \ge 90^\circ - \varepsilon$ (`StrictError` Default) |
 | :---: | :--- | :--- | :---: | :--- |
@@ -704,6 +728,10 @@ For quadrant systems, Cusp $1 = \text{ASC}$, Cusp $10 = \text{MC}$, Cusp $7 = \t
 | `'S'` | `Sripati` | Sripati | `polar_safe` | Valid for all $\|\phi\| < 90^\circ$ |
 | `'D'` | `EqualMc` | Equal from MC | `polar_safe` | Valid for all $\|\phi\| < 90^\circ$ |
 | `'H'` | `Horizontal` | Azimuthal / Horizontal | `polar_safe` | Valid for all $\|\phi\| < 90^\circ$ |
+| `'J'` | `SavardA` | Savard-A | `soft_fail` | Continuous up to $\|\phi\| < 90^\circ$; emits `PolarUnreliable` above $66.56^\circ$ |
+| `'f'` | `WholeSignFromFortune` | Whole Sign (from the Lot of Fortune) | `polar_safe` | Valid for all $\|\phi\| < 90^\circ$ |
+| `'s'` | `WholeSignFromSun` | Whole Sign (from the Sun) | `polar_safe` | Valid for all $\|\phi\| \le 90^\circ$ (horizon-independent) |
+| `'m'` | `WholeSignFromMoon` | Whole Sign (from the Moon) | `polar_safe` | Valid for all $\|\phi\| \le 90^\circ$ (horizon-independent) |
 
 *(At the exact geographic poles $|\phi| = 90^\circ$, all horizon-dependent systems return `Err(EphemerisError::SingularPole { latitude: phi })` because the horizon coincides with the celestial equator and local meridian `RAMC` is undefined).*
 

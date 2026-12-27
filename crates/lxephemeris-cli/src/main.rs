@@ -1577,6 +1577,16 @@ fn parse_cli_house_system(s: &str) -> Result<HouseSystem, EphemerisError> {
         "apc" => Ok(HouseSystem::Apc),
         "sripati" => Ok(HouseSystem::Sripati),
         "azimuthal" | "horizontal" => Ok(HouseSystem::Azimuthal),
+        "savard" | "savard_a" | "savard-a" => Ok(HouseSystem::SavardA),
+        "whole_sign_fortune" | "whole_sign_from_fortune" | "fortune" => {
+            Ok(HouseSystem::WholeSignFromFortune)
+        }
+        "whole_sign_sun" | "whole_sign_from_sun" | "surya_lagna" | "solar" => {
+            Ok(HouseSystem::WholeSignFromSun)
+        }
+        "whole_sign_moon" | "whole_sign_from_moon" | "chandra_lagna" => {
+            Ok(HouseSystem::WholeSignFromMoon)
+        }
         _ => Err(EphemerisError::InvalidInput {
             message: format!("Unknown house system '{s}'"),
         }),

@@ -65,13 +65,13 @@
   - Базовое среднее значение: $A_{\text{mean}}(t) = \lambda_{\text{star, mean\_geo\_no\_ab}}(t) - \lambda_{\text{target}}$, где положение звезды переводится из каталога **VizieR I/311** (*van Leeuwen 2007*, с лучевыми скоростями из **XHIP V/137D**) с собственным движением и параллаксом (`pmpx`) к средней эклиптике даты **без годичной аберрации**.
   - При `NutationMode::True` к $A_{\text{mean}}(t)$ всех 12 моделей (включая 3 звёздные) прибавляется одна и та же нутация по долготе $\Delta\psi$, что гарантирует строгую инвариантность сидерической долготы к флагу нутации.
 
-### 2.4. 23 системы домов и полярная политика (согласовано с контрактом `astra`)
-- Реализуются все 23 регистрозависимых кода `astra`: `P, K, O, R, C, A, W, B, M, T, U, X, V, L, Q, I, i, F, N, S, D, Y, H` + `houses_armc` + сектора Гоклена. Для Плацидуса (`P`) уравнение полудуги решается методом Иллинойса на скобке $[-\pi, \pi]$ с лимитом 50 итераций и допуском $10^{-13}\text{ рад}$.
+### 2.4. 27 систем домов и полярная политика (согласовано с контрактом `astra`)
+- Реализуются все 27 регистрозависимых кодов: `P, K, O, R, C, A, W, B, M, T, U, X, V, L, Q, I, i, F, N, S, D, Y, H, J, f, s, m` + `houses_armc` / `houses_armc_with_context` + сектора Гоклена. Для Плацидуса (`P`) уравнение полудуги решается методом Иллинойса на скобке $[-\pi, \pi]$ с лимитом 50 итераций и допуском $10^{-13}\text{ рад}$.
 - **Полярная политика (`PolarPolicy`) и 3 категории `astra`**:
   - По умолчанию в SDK установлен **`PolarPolicy::Strict`** (в полном соответствии с контрактом `astra` §5); режим `PolarPolicy::FallbackToPorphyry` включается явно в `HouseOptions`. Ответ всегда содержит `requested_house_system`, `effective_house_system`, `fallback_reason` и `warnings`:
     1. `hard_fail` (`P, K, i`) при $|\phi| \ge 90^\circ - \varepsilon$ (или неразрешимости полудуги): в `Strict` возвращает `Err(EphemerisError::UndefinedHouseSystem)`; в `FallbackToPorphyry` возвращает куспиды Порфирия (`O`) с `effective_house_system: HouseSystem::Porphyry` и `HouseWarning::PolarFallbackToPorphyry`.
-    2. `soft_fail` (`R, C, B, T, L, I, Y`) при $|\phi| \ge 90^\circ - \varepsilon$: вычисляет куспиды и добавляет `HouseWarning::PolarUnreliable` при любой политике (при математическом вырождении знаменателя — по правилу `PolarPolicy`).
-    3. `polar_safe` (`O, A, W, M, U, X, V, Q, F, N, S, D, H`): работают за полярным кругом; в точных полюсах $|\phi| = 90^\circ$ (где не определён местный меридиан) возвращают `Err(EphemerisError::UndefinedHouseSystem)` для систем, зависящих от RAMC/ASC (кроме `N` — $0^\circ$ Овна).
+    2. `soft_fail` (`R, C, B, T, L, I, Y, J`) при $|\phi| \ge 90^\circ - \varepsilon$: вычисляет куспиды и добавляет `HouseWarning::PolarUnreliable` при любой политике (при математическом вырождении знаменателя — по правилу `PolarPolicy`).
+    3. `polar_safe` (`O, A, W, M, U, X, V, Q, F, N, S, D, H, f, s, m`): работают за полярным кругом; в точных полюсах $|\phi| = 90^\circ$ (где не определён местный меридиан) возвращают `Err(EphemerisError::UndefinedHouseSystem)` для систем, зависящих от RAMC/ASC (кроме `N`, `s`, `m` — $0^\circ$ Овна, Солнце, Луна).
 
 ### 2.5. Лунные узлы, 3 варианта Лилит, 8 Уранидов + `Transpluto` и 50 Звёзд
 - **Средние лунные точки (`Mean_Node`, `Mean_South_Node`, `Mean_Lilith`)**: полиномы фундаментальных аргументов *Simon et al. (1994, A&A 282, 663)* в средней эклиптике даты; при `NutationMode::True` к долготе прибавляется $\Delta\psi$ (для совместимости с конвенцией SE и `astra`), широта $\beta = 0^\circ$, дистанция = среднее расстояние.

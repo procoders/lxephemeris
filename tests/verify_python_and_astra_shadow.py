@@ -53,7 +53,7 @@ def main() -> None:
 
     caps = json.loads(engine.capabilities_json())
     assert len(caps["ayanamsa_models"]) == 12
-    assert len(caps["house_systems"]) == 23
+    assert len(caps["house_systems"]) == 27
     assert "ephemeris_source" in caps and "ephemeris_version" in caps
 
     # Verify utc_from_local and typed exception hierarchy (R1.1, R1.3 & R10.1)
@@ -102,10 +102,11 @@ def main() -> None:
         assert math.isfinite(ay.effective_deg)
     lahiri_j2000 = engine.ayanamsa("lahiri", jd_j2000, 0.0, "TT", "true")
 
-    # Verify all 23 house systems
+    # Verify all 27 house systems
     house_codes = [
         "P", "K", "O", "R", "C", "A", "W", "B", "M", "T", "U", "X",
         "V", "L", "Q", "I", "i", "F", "N", "S", "D", "Y", "H",
+        "J", "f", "s", "m",
     ]
     for hcode in house_codes:
         h = engine.houses(jd_j2000, 51.5074, -0.1278, hcode, 0.0, "TT")
@@ -213,7 +214,7 @@ def main() -> None:
     assert len(swe_polar_c) == 12
     swe.set_polar_policy("strict")
 
-    print("[2/5] Verified all Python SDK methods, Phase 6 Astra closures, SweAdapter, 23 houses, 12 ayanamsas, eclipses, and batch buffers")
+    print("[2/5] Verified all Python SDK methods, Phase 6 Astra closures, SweAdapter, 27 houses, 12 ayanamsas, eclipses, and batch buffers")
 
     # 2. 32-Thread Concurrency Torture in Python (GIL-free parallel execution, 0.0 ULP bleed)
     def eval_profile(idx: int) -> tuple[float, float, float, float]:
