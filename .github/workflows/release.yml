@@ -20,8 +20,8 @@ jobs:
         platform:
           - { os: ubuntu-latest, target: x86_64, manylinux: auto }
           - { os: ubuntu-24.04-arm, target: aarch64, manylinux: auto }
-          - { os: macos-14, target: x86_64, manylinux: "" }
-          - { os: macos-14, target: aarch64, manylinux: "" }
+          - { os: macos-latest, target: x86_64, manylinux: "" }
+          - { os: macos-latest, target: aarch64, manylinux: "" }
           - { os: windows-latest, target: x64, manylinux: "" }
     steps:
       - uses: actions/checkout@v4
@@ -68,8 +68,8 @@ jobs:
         build:
           - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, lib_file: liblxephemeris_node.so, node_name: lxephemeris.linux-x64-gnu.node }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, lib_file: liblxephemeris_node.so, node_name: lxephemeris.linux-arm64-gnu.node }
-          - { os: macos-14, target: aarch64-apple-darwin, lib_file: liblxephemeris_node.dylib, node_name: lxephemeris.darwin-arm64.node }
-          - { os: macos-14, target: x86_64-apple-darwin, lib_file: liblxephemeris_node.dylib, node_name: lxephemeris.darwin-x64.node }
+          - { os: macos-latest, target: aarch64-apple-darwin, lib_file: liblxephemeris_node.dylib, node_name: lxephemeris.darwin-arm64.node }
+          - { os: macos-latest, target: x86_64-apple-darwin, lib_file: liblxephemeris_node.dylib, node_name: lxephemeris.darwin-x64.node }
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -152,7 +152,14 @@ jobs:
         if: env.NPM_TOKEN != ''
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: npm publish ./npm-dist/lxephemeris-*.tgz --access public
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          STATUS=$(curl -s -o /dev/null -w "%{http_code}" "https://registry.npmjs.org/lxephemeris/${VERSION}")
+          if [ "$STATUS" = "200" ]; then
+            echo "lxephemeris@${VERSION} is already published on npm — skipping."
+          else
+            npm publish ./npm-dist/lxephemeris-*.tgz --access public
+          fi
 
   publish-pypi:
     name: Publish to PyPI
@@ -187,9 +194,15 @@ jobs:
         if: env.CARGO_REGISTRY_TOKEN != ''
       - uses: dtolnay/rust-toolchain@stable
         if: env.CARGO_REGISTRY_TOKEN != ''
-      - name: Publish lxephemeris-core
+      - name: Publish lxephemeris-core and lxephemeris-cli
         if: env.CARGO_REGISTRY_TOKEN != ''
-        run: cargo publish -p lxephemeris-core
-      - name: Publish lxephemeris-cli
-        if: env.CARGO_REGISTRY_TOKEN != ''
-        run: cargo publish -p lxephemeris-cli
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          for crate in lxephemeris-core lxephemeris-cli; do
+            STATUS=$(curl -s -o /dev/null -w "%{http_code}" -A "lxephemeris-release" "https://crates.io/api/v1/crates/${crate}/${VERSION}")
+            if [ "$STATUS" = "200" ]; then
+              echo "${crate}@${VERSION} is already published on crates.io — skipping."
+            else
+              cargo publish -p "${crate}"
+            fi
+          done
