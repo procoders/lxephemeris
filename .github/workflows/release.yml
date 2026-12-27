@@ -185,14 +185,14 @@ jobs:
       - uses: actions/setup-node@v4
         if: env.NPM_TOKEN != ''
         with:
-          node-version: "22"
+          node-version: "24"
           registry-url: "https://registry.npmjs.org"
       - uses: actions/download-artifact@v4
         if: env.NPM_TOKEN != ''
         with:
           name: npm-package-tarball
           path: npm-dist
-      - name: Publish to npm registry
+      - name: Publish or stage to npm registry
         if: env.NPM_TOKEN != ''
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
@@ -202,7 +202,17 @@ jobs:
           if [ "$STATUS" = "200" ]; then
             echo "lxephemeris@${VERSION} is already published on npm — skipping."
           else
-            npm publish ./npm-dist/lxephemeris-*.tgz --access public
+            if ! OUTPUT=$(npm publish ./npm-dist/lxephemeris-*.tgz --access public 2>&1); then
+              echo "$OUTPUT"
+              if echo "$OUTPUT" | grep -q "E_STAGE_REQUIRED"; then
+                echo "Token requires staged publishing — staging lxephemeris@${VERSION} via npm@latest..."
+                npx --yes npm@latest stage publish ./npm-dist/lxephemeris-*.tgz --access public
+              else
+                exit 1
+              fi
+            else
+              echo "$OUTPUT"
+            fi
           fi
 
   publish-pypi:
