@@ -148,7 +148,7 @@ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
 - **Source**: Jet Propulsion Laboratory (JPL), California Institute of Technology, under contract with the National Aeronautics and Space Administration (NASA).
 - **References**:
   - Park, R. S., Folkner, W. M., Williams, J. G., & Boggs, D. H. (2021). *The JPL Planetary and Lunar Ephemerides DE440 and DE441*. The Astronomical Journal, 161(3), 105.
-  - JPL Solar System Dynamics Group, Horizons On-Line Ephemeris System (`https://ssd.jpl.nasa.gov/horizons/`), Navigation and Ancillary Information Facility (`https://naif.jpl.nasa.gov/`).
+  - JPL Solar System Dynamics Group, Horizons On-Line Ephemeris System (`https://ssd.jpl.nasa.gov/horizons/`), Small-Body Database (`https://ssd.jpl.nasa.gov/tools/sbdb_query.html`), Navigation and Ancillary Information Facility (`https://naif.jpl.nasa.gov/`).
 
 ### 6.2. CDS VizieR Star Catalogs (`I/311`, `I/239`, `V/137D`)
 This work has made use of the VizieR catalogue access tool, CDS, Strasbourg, France (DOI: `10.26093/cds/vizier`). The original description of the VizieR service was published in *A&AS 143, 23 (2000)*.

@@ -38,6 +38,23 @@ print("Minor bodies loaded:", caps["minor_bodies_loaded_count"], "Source:", caps
 print("Chiron safe interval (JD TT):", chiron_cov["safe_start_jd_tt"], "to", chiron_cov["safe_end_jd_tt"])
 ```
 
+### All Named Asteroids (26,689 Bodies)
+
+Put `asteroids_named_1850_2100.lxap` (420 MB, attached to the v1.3.0 GitHub Release) in the data directory next to `de440s.bsp`. It replaces `asteroids_68_1850_2100.bsp`: leave that file out, because it takes precedence and is loaded into memory whole.
+
+The pack is read from disk on demand and the 24 most recently used bodies stay in memory. Address any asteroid by its MPC number:
+
+```python
+engine = lxephemeris.Engine.from_data_dir("./data")
+spock = engine.calc("mpc:2309", 2446197.25, scale="UTC")
+print(spock.lon_deg, spock.lon_speed_deg_day)
+```
+
+- **Coverage**: 1850-01-01 to 2100-01-01.
+- **Precision**: 1,597 bodies come straight from JPL Horizons (within `0.02"`), including the 68 above and the near-Earth asteroids. The others are our own integration of JPL orbital elements: within `0.6"` of Horizons for 1,000 random bodies, `0.1"` at the median.
+- **Bennu** (`mpc:101955`) before 1900 is extrapolated; Horizons does not publish it that early.
+- `verify_manifest_sha256=True` does not check the pack. Its SHA-256 is in the release notes.
+
 ### TypeScript / Node.js: Load `Engine` (`JsEngine`)
 
 ```typescript
