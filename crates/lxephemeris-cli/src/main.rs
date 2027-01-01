@@ -5,8 +5,9 @@
 
 use base64::Engine as _;
 use clap::{Parser, Subcommand};
+use lxephemeris_core::asteroid_pack::{build_asteroid_pack, encode_body, AsteroidPack, PackSpec};
 use lxephemeris_core::daf::{
-    build_daf_spk_bytes, extract_segment_words, fit_type21_to_type2_segment, parse_daf_spk,
+    build_daf_spk_bytes, eval_spk_type21, extract_segment_words, fit_type21_to_type2_segment, parse_daf_spk,
     DafSegmentInput,
 };
 use lxephemeris_core::manifest::{
@@ -17,13 +18,15 @@ use lxephemeris_core::{
     body_display_name, julday, map_zodiac_placement, AniseSpkBackend, AyanamsaModel, BodyId,
     CalcOptions, CalendarKind, Engine, EngineConfig, EphemerisError, HipId, HouseOptions,
     HouseSystem, HypotheticalId, LunarPointId, MpcNumber, NutationMode, Observer, PlanetId,
-    PolarPolicy, SpkSource, SplitJd, TimeInput, Zodiac, JD_1850_01_01, JD_2100_01_01, JD_J2000,
-    MINOR_BODIES_68,
+    PolarPolicy, SpkSource, SplitJd, TimeInput, Zodiac, AU_KM, JD_1850_01_01, JD_2100_01_01, JD_J2000,
+    MINOR_BODIES_68, SECONDS_PER_DAY,
 };
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 #[derive(Debug, Parser)]
@@ -56,6 +59,22 @@ enum Commands {
         manifest: PathBuf,
         #[arg(long, default_value = "data/cache/horizons_spk")]
         cache_dir: PathBuf,
+    },
+    /// Encode raw Horizons SPK files (`<mpc>.bsp`) into one compact disk-backed asteroid pack
+    BuildPack {
+        /// Directory with one Horizons SPK per body, named `<mpc>.bsp`
+        #[arg(long)]
+        spk_dir: PathBuf,
+        #[arg(long, default_value = "data/de440s.bsp")]
+        de440s: PathBuf,
+        #[arg(long, default_value = "data/asteroids_named_1850_2100.lxap")]
+        output: PathBuf,
+        /// Maximum geocentric angular error introduced by compression
+        #[arg(long, default_value_t = 0.02)]
+        tolerance_arcsec: f64,
+        /// Optional per-body JSON report (size, segments, residuals against the source SPK)
+        #[arg(long)]
+        report: Option<PathBuf>,
     },
     /// Atomically synchronize and verify IERS finals2000A (UT1-UTC) and leap seconds tables
     DataSync {
@@ -241,6 +260,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             run_build_spk(&start, &stop, &de440s, &output, &manifest, &cache_dir)?;
             Ok(())
         }
+        Commands::BuildPack {
+            spk_dir,
+            de440s,
+            output,
+            tolerance_arcsec,
+            report,
+        } => run_build_pack(&spk_dir, &de440s, &output, tolerance_arcsec, report.as_deref()),
         Commands::DataSync { data_dir } => {
             run_data_sync(&data_dir)?;
             Ok(())
@@ -978,6 +1004,190 @@ fn run_build_spk(
         "Max Chebyshev Type 2 residuals across all 68 bodies: pos={:.4} m (< 0.5 m), vel={:.5} mm/s (< 0.01 mm/s)",
         worst_pos_err_m, worst_vel_err_mm_s
     );
+    Ok(())
+}
+
+/// One body's source trajectory: contiguous Type 21 segments relative to a single center.
+struct SourceOrbit {
+    target_id: i32,
+    center_id: i32,
+    frame_id: i32,
+    segments: Vec<(f64, f64, Vec<f64>)>,
+}
+
+impl SourceOrbit {
+    fn load(path: &Path) -> Result<Self, EphemerisError> {
+        let label = path.display().to_string();
+        let corrupt = |reason: &str| EphemerisError::CorruptKernel {
+            path: label.clone(),
+            reason: reason.to_owned(),
+        };
+        let bytes = fs::read(path).map_err(|e| EphemerisError::MissingData {
+            detail: format!("Failed to read '{label}': {e}"),
+        })?;
+        let daf = parse_daf_spk(&bytes, &label)?;
+        let first = daf.segments.first().ok_or_else(|| corrupt("no segments"))?;
+        let mut segments = Vec::with_capacity(daf.segments.len());
+        for seg in &daf.segments {
+            if (seg.target_id, seg.center_id, seg.frame_id, seg.spk_type)
+                != (first.target_id, first.center_id, first.frame_id, 21)
+            {
+                return Err(corrupt("expected Type 21 segments for one target and center"));
+            }
+            let words = extract_segment_words(&bytes, seg, daf.little_endian, &label)?;
+            segments.push((seg.start_et_s, seg.end_et_s, words));
+        }
+        segments.sort_by(|a, b| a.0.total_cmp(&b.0));
+        if segments
+            .iter()
+            .zip(segments.iter().skip(1))
+            .any(|(a, b)| (b.0 - a.1).abs() > 1e-3)
+        {
+            return Err(corrupt("segments are not contiguous"));
+        }
+        Ok(Self {
+            target_id: first.target_id,
+            center_id: first.center_id,
+            frame_id: first.frame_id,
+            segments,
+        })
+    }
+
+    fn range(&self) -> (f64, f64) {
+        (
+            self.segments.first().map_or(f64::NAN, |s| s.0),
+            self.segments.last().map_or(f64::NAN, |s| s.1),
+        )
+    }
+
+    fn state(&self, et_s: f64) -> Result<([f64; 3], [f64; 3]), EphemerisError> {
+        let idx = self
+            .segments
+            .partition_point(|s| s.1 < et_s)
+            .min(self.segments.len().saturating_sub(1));
+        let words = self.segments.get(idx).map_or(&[][..], |s| s.2.as_slice());
+        eval_spk_type21(words, et_s, self.target_id)
+    }
+}
+
+fn run_build_pack(
+    spk_dir: &Path,
+    de440s: &Path,
+    output: &Path,
+    tolerance_arcsec: f64,
+    report: Option<&Path>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut sources: Vec<(u32, PathBuf)> = fs::read_dir(spk_dir)?
+        .filter_map(|entry| {
+            let path = entry.ok()?.path();
+            let is_bsp = path.extension().is_some_and(|e| e == "bsp");
+            let mpc = path.file_stem()?.to_str()?.parse().ok()?;
+            is_bsp.then_some((mpc, path))
+        })
+        .collect();
+    sources.sort();
+    let (_, first_path) = sources.first().ok_or("no <mpc>.bsp files found")?;
+    let first = SourceOrbit::load(first_path)?;
+    let (start_et_s, end_et_s) = first.range();
+    let spec = PackSpec {
+        center_id: first.center_id,
+        frame_id: first.frame_id,
+        start_et_s,
+        end_et_s,
+        tolerance_arcsec,
+        root_spans: 90,
+    };
+    let planets = AniseSpkBackend::from_bsp_paths(&[de440s])?;
+    let earth = |et_s: f64| {
+        planets
+            .state_icrf_km_split(399, spec.center_id, JD_J2000, et_s / SECONDS_PER_DAY)
+            .map(|s| (s.pos_km, s.vel_km_s))
+    };
+
+    let started = Instant::now();
+    let next = AtomicUsize::new(0);
+    let encoded = Mutex::new(Vec::with_capacity(sources.len()));
+    let workers = std::thread::available_parallelism().map_or(1, usize::from);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                while let Some((mpc, path)) = sources.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let block = SourceOrbit::load(path).and_then(|orbit| {
+                        let (start, end) = orbit.range();
+                        if orbit.target_id != MpcNumber(*mpc).standard_naif_spk_id()
+                            || (orbit.center_id, orbit.frame_id) != (spec.center_id, spec.frame_id)
+                            || (start - spec.start_et_s).abs() > 1.0
+                            || (end - spec.end_et_s).abs() > 1.0
+                        {
+                            return Err(EphemerisError::CorruptKernel {
+                                path: path.display().to_string(),
+                                reason: "target, center or time range differs from the pack".to_owned(),
+                            });
+                        }
+                        encode_body(&spec, |t| orbit.state(t), earth)
+                    });
+                    encoded
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push((*mpc, block));
+                }
+            });
+        }
+    });
+    let mut blocks = Vec::with_capacity(sources.len());
+    for (mpc, block) in encoded.into_inner()? {
+        blocks.push((mpc, block.map_err(|e| format!("MPC {mpc}: {e}"))?));
+    }
+    let sizes: BTreeMap<u32, usize> = blocks.iter().map(|(mpc, b)| (*mpc, b.len())).collect();
+    let bytes = build_asteroid_pack(&spec, blocks)?;
+    let tmp = output.with_extension("lxap.tmp");
+    fs::write(&tmp, &bytes)?;
+    println!(
+        "Encoded {} bodies in {:.1} s on {workers} threads: {:.2} MB",
+        sources.len(),
+        started.elapsed().as_secs_f64(),
+        bytes.len() as f64 / 1e6
+    );
+
+    // Independent check of the written file against the source SPK, at epochs unrelated to the fit.
+    let pack = AsteroidPack::open(&tmp)?;
+    let mut rows = Vec::with_capacity(sources.len());
+    let mut worst_arcsec = 0.0_f64;
+    for (mpc, path) in &sources {
+        let orbit = SourceOrbit::load(path)?;
+        let (mut max_arcsec, mut max_speed, mut min_au) = (0.0_f64, 0.0_f64, f64::INFINITY);
+        for i in 0..4000_u32 {
+            let frac = (f64::from(i) * 0.618_033_988_749_895 + f64::from(*mpc) * 1e-4).fract();
+            let t = start_et_s + frac * (end_et_s - start_et_s);
+            let ((p, v), (q, w), (e, _)) =
+                (orbit.state(t)?, pack.state_km(orbit.target_id, t)?, earth(t)?);
+            let norm = |a: [f64; 3], b: [f64; 3]| {
+                a.iter().zip(b).map(|(x, y)| (x - y).powi(2)).sum::<f64>().sqrt()
+            };
+            let dist = norm(p, e);
+            let arcsec = |x: f64| (x / dist).to_degrees() * 3600.0;
+            max_arcsec = max_arcsec.max(arcsec(norm(p, q)));
+            max_speed = max_speed.max(arcsec(norm(v, w)) * SECONDS_PER_DAY);
+            min_au = min_au.min(dist / AU_KM);
+        }
+        worst_arcsec = worst_arcsec.max(max_arcsec);
+        rows.push(serde_json::json!({
+            "mpc": mpc,
+            "bytes": sizes.get(mpc),
+            "max_err_arcsec": max_arcsec,
+            "max_speed_err_arcsec_per_day": max_speed,
+            "min_sampled_distance_au": min_au,
+        }));
+    }
+    println!("Worst sampled error against the source SPK: {worst_arcsec:.4} arcsec");
+    if let Some(path) = report {
+        fs::write(path, serde_json::to_string_pretty(&rows)?)?;
+    }
+    if worst_arcsec > tolerance_arcsec * 1.01 {
+        return Err(format!("{} exceeds the tolerance; pack kept as .tmp", tmp.display()).into());
+    }
+    fs::rename(&tmp, output)?;
+    println!("Wrote {}", output.display());
     Ok(())
 }
 

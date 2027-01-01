@@ -3,6 +3,7 @@
 //! Isolates all DAF/SPK kernel access behind the internal [`SpkSource`] trait and statically
 //! verifies `Send + Sync` on [`anise::almanac::Almanac`].
 
+use crate::asteroid_pack::AsteroidPack;
 use crate::daf::{
     eval_spk_type21, extract_segment_words, parse_daf_spk, parse_daf_spk_file_headers,
     DafSegmentDescriptor, DafSpkFile,
@@ -310,6 +311,7 @@ pub struct AniseSpkBackend {
     type21_by_target: BTreeMap<i32, Vec<Type21SegmentData>>,
     lazy_kernels: Vec<LazyMinorKernel>,
     lazy_targets: BTreeSet<i32>,
+    pack: Option<AsteroidPack>,
 }
 
 assert_impl_all!(AniseSpkBackend: Send, Sync);
@@ -494,6 +496,7 @@ impl AniseSpkBackend {
             type21_by_target,
             lazy_kernels,
             lazy_targets,
+            pack: None,
         })
     }
 
@@ -555,7 +558,27 @@ impl AniseSpkBackend {
             type21_by_target,
             lazy_kernels: Vec::new(),
             lazy_targets: BTreeSet::new(),
+            pack: None,
         })
+    }
+
+    /// Attaches a compact minor-planet pack. Bodies also present in a `.bsp` kernel keep using it.
+    #[must_use]
+    pub fn with_asteroid_pack(mut self, pack: AsteroidPack) -> Self {
+        self.pack = Some(pack);
+        self
+    }
+
+    /// Returns the attached minor-planet pack, if any.
+    #[must_use]
+    pub const fn asteroid_pack(&self) -> Option<&AsteroidPack> {
+        self.pack.as_ref()
+    }
+
+    fn pack_for(&self, naif_id: i32) -> Option<&AsteroidPack> {
+        let pack = self.pack.as_ref()?;
+        (!self.coverage_by_target.contains_key(&naif_id) && pack.coverage(naif_id).is_some())
+            .then_some(pack)
     }
 
     /// Returns a reference to the underlying [`anise::almanac::Almanac`].
@@ -805,6 +828,40 @@ impl SpkSource for AniseSpkBackend {
             }
         }
 
+        if target_naif_id != observer_naif_id {
+            if let Some(pack) = self.pack_for(target_naif_id) {
+                let (pos, vel) = pack.state_km(target_naif_id, et_s)?;
+                let center = self.state_icrf_km_split(
+                    pack.center_id(),
+                    observer_naif_id,
+                    jd_tdb_1,
+                    jd_tdb_2,
+                )?;
+                let ([x, y, z], [cx, cy, cz]) = (pos, center.pos_km);
+                let ([vx, vy, vz], [wx, wy, wz]) = (vel, center.vel_km_s);
+                return Ok(SpkState {
+                    pos_km: [x + cx, y + cy, z + cz],
+                    vel_km_s: [vx + wx, vy + wy, vz + wz],
+                    target_id: target_naif_id,
+                    observer_id: observer_naif_id,
+                });
+            }
+            if self.pack_for(observer_naif_id).is_some() {
+                let st = self.state_icrf_km_split(
+                    observer_naif_id,
+                    target_naif_id,
+                    jd_tdb_1,
+                    jd_tdb_2,
+                )?;
+                return Ok(SpkState {
+                    pos_km: st.pos_km.map(|x| -x),
+                    vel_km_s: st.vel_km_s.map(|x| -x),
+                    target_id: target_naif_id,
+                    observer_id: observer_naif_id,
+                });
+            }
+        }
+
         if self.lazy_targets.contains(&target_naif_id)
             || self.lazy_targets.contains(&observer_naif_id)
         {
@@ -927,6 +984,7 @@ impl SpkSource for AniseSpkBackend {
     fn target_coverage(&self, target_naif_id: i32) -> Result<&TargetCoverage, EphemerisError> {
         self.coverage_by_target
             .get(&target_naif_id)
+            .or_else(|| self.pack.as_ref()?.coverage(target_naif_id))
             .ok_or_else(|| EphemerisError::UnsupportedBody {
                 body: format!("NAIF:{target_naif_id}"),
             })

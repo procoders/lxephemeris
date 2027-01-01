@@ -172,7 +172,8 @@ impl DataManifest {
     }
 
     /// Validates both the manifest metadata (`validate()`) and that the kernel files on disk in
-    /// `data_dir` exist and match `size_bytes` recorded in `manifest.json`.
+    /// `data_dir` exist and match `size_bytes` recorded in `manifest.json`. The minor-bodies kernel
+    /// may be absent when an asteroid pack is present.
     pub fn validate_with_dir(&self, data_dir: & std::path::Path) -> Result<(), EphemerisError> {
         self.validate()?;
 
@@ -192,6 +193,9 @@ impl DataManifest {
         }
 
         let m_path = data_dir.join(&self.minor_bodies_kernel.filename);
+        if !m_path.exists() && data_dir.join(crate::asteroid_pack::ASTEROID_PACK_FILENAME).exists() {
+            return Ok(());
+        }
         let m_meta = std::fs::metadata(&m_path).map_err(|e| EphemerisError::MissingData {
             detail: format!("Missing minor bodies kernel {}: {e}", m_path.display()),
         })?;

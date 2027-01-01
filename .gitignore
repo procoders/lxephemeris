@@ -4,6 +4,7 @@
 
 # Ephemeris binary kernels (tracked via SHA-256 in data/manifest.json) and Horizons download cache
 /data/*.bsp
+/data/*.lxap
 /data/*.tmp
 /data/.cache/
 /data/cache/

@@ -4,6 +4,7 @@
 
 pub mod almanac;
 pub mod aspects;
+pub mod asteroid_pack;
 pub mod astrometry;
 pub mod ayanamsa;
 pub mod daf;

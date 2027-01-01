@@ -17,7 +17,7 @@ use crate::stars::calc_star_in_moment;
 use crate::time::{TimeInput, TimeTable};
 use crate::types::{
     AbMode, BodyId, CalcOptions, Equinox, NutationMode, Observer, Origin, Plane, PlanetId,
-    TargetKind, Zodiac, AU_KM, MINOR_BODIES_68, SECONDS_PER_DAY,
+    TargetKind, Zodiac, AU_KM, SECONDS_PER_DAY,
 };
 use serde::{Deserialize, Serialize};
 use sofars::astro::{ab, ld, pvtob, refco};
@@ -107,15 +107,8 @@ pub fn resolve_spk_target(body: BodyId) -> Result<(i32, TargetKind, f64), Epheme
             Ok((p.naif_target_id(), p.target_kind(), h))
         }
         BodyId::MinorPlanet(mpc) => {
-            let spec = MINOR_BODIES_68
-                .binary_search_by_key(&mpc, |s| s.mpc)
-                .map(|idx| MINOR_BODIES_68.get(idx))
-                .ok()
-                .flatten()
-                .ok_or_else(|| EphemerisError::UnsupportedBody {
-                    body: format!("{body:?}"),
-                })?;
-            Ok((spec.mpc.standard_naif_spk_id(), TargetKind::MinorBodyCenter, H_PLANET_DAYS))
+            // Availability is decided by the loaded kernels and pack (`SpkSource::target_coverage`).
+            Ok((mpc.standard_naif_spk_id(), TargetKind::MinorBodyCenter, H_PLANET_DAYS))
         }
         other => Err(EphemerisError::UnsupportedBody {
             body: format!("{other:?}"),

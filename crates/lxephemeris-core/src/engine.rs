@@ -12,6 +12,7 @@ use crate::aspects::{
     natal_transits_in_range, search_exact_aspect, void_of_course_moon_in_range, AspectHit,
     AspectPreset, DeclinationAspectHit, ExactAspectEvent, VoidOfCourseInterval,
 };
+use crate::asteroid_pack::{AsteroidPack, ASTEROID_PACK_FILENAME};
 use crate::astrometry::{
     apply_aberration_and_deflection_icrf, azalt, azalt_from_ecliptic, azalt_rev,
     calc_body_in_moment, eval_spk_target_vector_au_seeded, resolve_spk_target, rise_trans,
@@ -261,6 +262,7 @@ impl Engine {
             let p_path = dir.join(&manifest.planetary_kernel.filename);
             let m_path = dir.join(&manifest.minor_bodies_kernel.filename);
 
+            let has_minor_kernel = m_path.exists();
             if config.verify_manifest_sha256 {
                 let p_bytes = fs::read(&p_path).map_err(|e| EphemerisError::MissingData {
                     detail: format!("Failed to read {}: {e}", p_path.display()),
@@ -271,18 +273,24 @@ impl Engine {
                         reason: "SHA-256 mismatch against manifest.json".to_owned(),
                     });
                 }
-                let m_bytes = fs::read(&m_path).map_err(|e| EphemerisError::MissingData {
-                    detail: format!("Failed to read {}: {e}", m_path.display()),
-                })?;
-                if sha256_hex(&m_bytes) != manifest.minor_bodies_kernel.sha256 {
-                    return Err(EphemerisError::CorruptKernel {
-                        path: m_path.display().to_string(),
-                        reason: "SHA-256 mismatch against manifest.json".to_owned(),
-                    });
+                if has_minor_kernel {
+                    let m_bytes = fs::read(&m_path).map_err(|e| EphemerisError::MissingData {
+                        detail: format!("Failed to read {}: {e}", m_path.display()),
+                    })?;
+                    if sha256_hex(&m_bytes) != manifest.minor_bodies_kernel.sha256 {
+                        return Err(EphemerisError::CorruptKernel {
+                            path: m_path.display().to_string(),
+                            reason: "SHA-256 mismatch against manifest.json".to_owned(),
+                        });
+                    }
                 }
             }
 
-            (vec![p_path, m_path], Some(manifest))
+            let mut paths = vec![p_path];
+            if has_minor_kernel {
+                paths.push(m_path);
+            }
+            (paths, Some(manifest))
         } else {
             let mut paths: Vec<PathBuf> = Vec::new();
             for candidate in [
@@ -316,7 +324,16 @@ impl Engine {
             })
             .collect();
 
-        let spk = AniseSpkBackend::from_bsp_paths(&bsp_paths)?;
+        let mut spk = AniseSpkBackend::from_bsp_paths(&bsp_paths)?;
+        let pack_path = dir.join(ASTEROID_PACK_FILENAME);
+        if pack_path.exists() {
+            spk = spk.with_asteroid_pack(AsteroidPack::open(pack_path)?);
+        }
+        if manifest_opt.is_some() {
+            for spec in &MINOR_BODIES_68 {
+                spk.target_coverage(spec.mpc.standard_naif_spk_id())?;
+            }
+        }
         let time_table =
             TimeTable::load_or_embedded(dir, config.pin_time_table_version.as_deref())?;
         let custom_stars = if dir.join("sefstars.txt").exists() {
