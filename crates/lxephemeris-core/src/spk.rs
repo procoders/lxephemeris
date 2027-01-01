@@ -107,6 +107,61 @@ pub trait SpkSource: Send + Sync {
     fn segments(&self) -> &[DafSegmentDescriptor];
 }
 
+/// Returns `true` if `spk` provides gap-free coverage of `[min_tdb, max_tdb]` for `naif_id`
+/// AND every intermediate SPK center on the chain from `naif_id` to the Solar System Barycenter (`0`).
+pub(crate) fn spk_chain_covers(
+    spk: &dyn SpkSource,
+    naif_id: i32,
+    min_tdb: f64,
+    max_tdb: f64,
+) -> bool {
+    fn check(
+        spk: &dyn SpkSource,
+        target_id: i32,
+        min_tdb: f64,
+        max_tdb: f64,
+        depth: u8,
+    ) -> bool {
+        if target_id == 0 {
+            return true;
+        }
+        if depth >= 8 {
+            return false;
+        }
+        let Ok(cov) = spk.target_coverage(target_id) else {
+            return false;
+        };
+        if cov.has_gaps || min_tdb < cov.start_jd_tdb || max_tdb > cov.end_jd_tdb {
+            return false;
+        }
+        if cov.center_id == target_id {
+            return false;
+        }
+        let mut checked_any_seg_center = false;
+        for seg in spk.segments() {
+            if seg.target_id == target_id
+                && seg.end_jd_tdb >= min_tdb
+                && seg.start_jd_tdb <= max_tdb
+            {
+                checked_any_seg_center = true;
+                let seg_lo = seg.start_jd_tdb.max(min_tdb);
+                let seg_hi = seg.end_jd_tdb.min(max_tdb);
+                if seg.center_id == target_id
+                    || !check(spk, seg.center_id, seg_lo, seg_hi, depth + 1)
+                {
+                    return false;
+                }
+            }
+        }
+        if !checked_any_seg_center {
+            return check(spk, cov.center_id, min_tdb, max_tdb, depth + 1);
+        }
+        true
+    }
+
+    check(spk, naif_id, min_tdb, max_tdb, 0)
+}
+
 struct Type21SegmentData {
     start_et_s: f64,
     end_et_s: f64,

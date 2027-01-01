@@ -12,7 +12,7 @@ use crate::frame::{
 use crate::hypothetical::calc_hypothetical_in_moment;
 use crate::lunar::calc_lunar_point_in_moment;
 use crate::moment::{EpochContext, Moment, H_MOON_DAYS, H_PLANET_DAYS};
-use crate::spk::SpkSource;
+use crate::spk::{spk_chain_covers, SpkSource};
 use crate::stars::calc_star_in_moment;
 use crate::time::{TimeInput, TimeTable};
 use crate::types::{
@@ -615,6 +615,33 @@ pub fn calc_spk_body_in_moment(
     })
 }
 
+/// Evaluates `(lon_deg, lat_deg, dist_au)` of `body` inside `moment` with bit-for-bit parity to
+/// [`calc_body_in_moment`], skipping the unused visual-magnitude SPK lookup and `CalcResult`
+/// string allocations when `options.include_speed == false` and `options.zodiac == Zodiac::Tropical`.
+pub(crate) fn calc_equatorial_pos_in_moment(
+    moment: &Moment<'_>,
+    body: BodyId,
+    options: &CalcOptions,
+) -> Result<(f64, f64, f64), EphemerisError> {
+    if !options.include_speed
+        && options.zodiac == Zodiac::Tropical
+        && matches!(body, BodyId::Planet(_) | BodyId::MinorPlanet(_))
+    {
+        let (target_id, _, _) = resolve_spk_target(body)?;
+        let (pos_0, _) = eval_spk_target_vector_au_seeded(
+            moment.spk(),
+            moment.center(),
+            target_id,
+            options,
+            None,
+        )?;
+        let c = cart_to_spherical(&pos_0);
+        return Ok((c.lon_deg, c.lat_deg, c.dist));
+    }
+    let res = calc_body_in_moment(moment, body, options)?;
+    Ok((res.lon_deg, res.lat_deg, res.dist_au))
+}
+
 /// Evaluates any [`BodyId`] (`Planet`, `MinorPlanet`, `LunarPoint`, `Hypothetical`, `FixedStar`, or `EclNut`)
 /// inside a [`Moment`].
 pub fn calc_body_in_moment(
@@ -925,7 +952,7 @@ pub enum DiscMode {
     BottomLimb,
 }
 
-/// Horizon event type for [`rise_trans`].
+/// Horizon event type for [`rise_trans`] and [`rise_trans_in_range`].
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum RiseTransEvent {
@@ -937,6 +964,44 @@ pub enum RiseTransEvent {
     UpperTransit,
     /// Lower meridian culmination ($H = \pm 180^\circ$).
     LowerTransit,
+}
+
+impl RiseTransEvent {
+    /// Returns the canonical snake_case name of this horizon/meridian event.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Rise => "rise",
+            Self::Set => "set",
+            Self::UpperTransit => "upper_transit",
+            Self::LowerTransit => "lower_transit",
+        }
+    }
+}
+
+impl std::str::FromStr for RiseTransEvent {
+    type Err = EphemerisError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "rise" => Ok(Self::Rise),
+            "set" => Ok(Self::Set),
+            "upper" | "upper_transit" | "culmination" => Ok(Self::UpperTransit),
+            "lower" | "lower_transit" | "anti_culmination" => Ok(Self::LowerTransit),
+            other => Err(EphemerisError::InvalidInput {
+                message: format!("Unknown transit event '{other}'"),
+            }),
+        }
+    }
+}
+
+/// A single horizon or meridian crossing returned by [`rise_trans_in_range`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct RiseTransOccurrence {
+    /// Event kind (`Rise`, `Set`, `UpperTransit`, or `LowerTransit`).
+    pub event: RiseTransEvent,
+    /// Exact event instant in `JD_UT1`.
+    pub jd_ut1: f64,
 }
 
 /// Options for [`rise_trans`].
@@ -990,6 +1055,39 @@ impl RiseTransOptions {
     }
 }
 
+fn spk_covers_rise_trans_window(
+    spk: &dyn SpkSource,
+    time_table: &TimeTable,
+    body: BodyId,
+    jd_ut1_start: f64,
+    span_days: f64,
+) -> bool {
+    if !jd_ut1_start.is_finite() || !span_days.is_finite() || span_days < 0.0 {
+        return false;
+    }
+    let (_, _, tdb_start, _) =
+        time_table.resolve_scales(TimeInput::from_ut1_jd(jd_ut1_start), None);
+    let (_, _, tdb_end, _) =
+        time_table.resolve_scales(TimeInput::from_ut1_jd(jd_ut1_start + span_days), None);
+    let pad_days = if matches!(body, BodyId::MinorPlanet(_)) {
+        20.0
+    } else {
+        0.5
+    };
+    let min_tdb = tdb_start.jd_f64() - pad_days;
+    let max_tdb = tdb_end.jd_f64() + pad_days;
+    let covers = |naif_id: i32| -> bool { spk_chain_covers(spk, naif_id, min_tdb, max_tdb) };
+    if !(covers(399) && covers(10) && covers(5) && covers(6)) {
+        return false;
+    }
+    match body {
+        BodyId::Planet(p) => covers(p.naif_target_id()),
+        BodyId::MinorPlanet(mpc) => covers(mpc.standard_naif_spk_id()),
+        BodyId::FixedStar(_) => true,
+        _ => false,
+    }
+}
+
 /// Finds the next occurrence (`JD_UT1`) of `event` (`Rise`, `Set`, `UpperTransit`, `LowerTransit`)
 /// after `jd_ut1_start` for `body` at `observer`, refining the root with the Illinois method to
 /// $< 10^{-8}\text{ d}$ ($\approx 0.86\text{ ms}$). Returns `Ok(None)` if the body is circumpolar
@@ -1003,9 +1101,39 @@ pub fn rise_trans(
     event: RiseTransEvent,
     options: RiseTransOptions,
 ) -> Result<Option<f64>, EphemerisError> {
+    rise_trans_inner(
+        spk,
+        time_table,
+        body,
+        observer,
+        jd_ut1_start,
+        event,
+        options,
+        false,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rise_trans_inner(
+    spk: &dyn SpkSource,
+    time_table: &TimeTable,
+    body: BodyId,
+    observer: Observer,
+    jd_ut1_start: f64,
+    event: RiseTransEvent,
+    options: RiseTransOptions,
+    allow_short_span: bool,
+    include_exact_start: bool,
+) -> Result<Option<f64>, EphemerisError> {
+    let valid_span = if allow_short_span {
+        options.max_search_days > 0.0 && options.max_search_days <= 36_525.0
+    } else {
+        (0.01..=36_525.0).contains(&options.max_search_days)
+    };
     if !jd_ut1_start.is_finite()
         || !options.max_search_days.is_finite()
-        || !(0.01..=36_525.0).contains(&options.max_search_days)
+        || !valid_span
         || !options.pressure_hpa.is_finite()
         || !options.temperature_c.is_finite()
         || options
@@ -1037,17 +1165,26 @@ pub fn rise_trans(
         include_speed: false,
     };
 
-    let eval_at_ut1 = |jd_ut1: f64| -> Result<(f64, f64), EphemerisError> {
-        let m = Moment::new(
+    let in_full_cov =
+        spk_covers_rise_trans_window(spk, time_table, body, jd_ut1_start, options.max_search_days);
+    let skip_giants = in_full_cov
+        && matches!(
+            body,
+            BodyId::Planet(PlanetId::Sun | PlanetId::Moon) | BodyId::FixedStar(_)
+        );
+
+    let eval_detailed_at_ut1 = |jd_ut1: f64| -> Result<(f64, f64, f64, f64), EphemerisError> {
+        let m = Moment::new_for_horizon(
             spk,
             time_table,
             TimeInput::from_ut1_jd(jd_ut1),
             Some(observer),
+            skip_giants,
         )?;
-        let res = calc_body_in_moment(&m, body, &calc_opts)?;
+        let (lon_deg, lat_deg, dist_au) = calc_equatorial_pos_in_moment(&m, body, &calc_opts)?;
         let target_alt_deg = options.custom_horizon_alt_deg.unwrap_or_else(|| {
-            // Compute true distance-dependent apparent semi-diameter from topocentric distance res.dist_au
-            let dist_km = (res.dist_au * AU_KM).max(1_000.0);
+            // Compute true distance-dependent apparent semi-diameter from topocentric distance dist_au
+            let dist_km = (dist_au * AU_KM).max(1_000.0);
             let sd_deg = match body {
                 BodyId::Planet(PlanetId::Sun) => {
                     let s_deg = (695_700.0_f64 / dist_km).clamp(0.0, 1.0).asin().to_degrees();
@@ -1072,98 +1209,943 @@ pub fn rise_trans(
         let hz = azalt(
             observer,
             m.center().gast_rad,
-            res.lon_deg,
-            res.lat_deg,
+            lon_deg,
+            lat_deg,
             AtmosphereParams::airless(),
         );
-        Ok((hz.altitude_true_deg - target_alt_deg, hz.hour_angle_deg))
+        Ok((
+            hz.altitude_true_deg - target_alt_deg,
+            hz.hour_angle_deg,
+            lat_deg,
+            target_alt_deg,
+        ))
     };
 
-    // Coarse step of 0.5 hours (1/48 day) across max_search_days
-    let step_days = 1.0 / 48.0;
-    let total_steps = ((options.max_search_days / step_days).ceil() as usize).max(2);
+    let eval_at_ut1 = |jd_ut1: f64| -> Result<(f64, f64), EphemerisError> {
+        let (alt_diff, ha, _, _) = eval_detailed_at_ut1(jd_ut1)?;
+        Ok((alt_diff, ha))
+    };
 
-    let mut t_prev = jd_ut1_start;
-    let (mut alt_prev, mut ha_prev) = eval_at_ut1(t_prev)?;
-
-    for step in 1..=total_steps {
-        let t_curr = (jd_ut1_start + (step as f64) * step_days)
-            .min(jd_ut1_start + options.max_search_days);
-        let (alt_curr, ha_curr) = eval_at_ut1(t_curr)?;
-
-        let bracket_found = match event {
+    let is_bracket = |alt_prev: f64, ha_prev: f64, alt_curr: f64, ha_curr: f64| -> bool {
+        match event {
             RiseTransEvent::Rise => alt_prev < 0.0 && alt_curr >= 0.0,
             RiseTransEvent::Set => alt_prev > 0.0 && alt_curr <= 0.0,
             RiseTransEvent::UpperTransit => {
                 ha_prev < 0.0 && ha_curr >= 0.0 && (ha_curr - ha_prev).abs() < 90.0
             }
             RiseTransEvent::LowerTransit => {
-                // Shift hour angle by 180 deg into [-180, 180)
                 let l_prev = (ha_prev + 360.0).rem_euclid(360.0) - 180.0;
                 let l_curr = (ha_curr + 360.0).rem_euclid(360.0) - 180.0;
                 l_prev < 0.0 && l_curr >= 0.0 && (l_curr - l_prev).abs() < 90.0
             }
+        }
+    };
+
+    let scalar_of = |alt_diff: f64, ha: f64| -> f64 {
+        match event {
+            RiseTransEvent::Rise | RiseTransEvent::Set => alt_diff,
+            RiseTransEvent::UpperTransit => ha,
+            RiseTransEvent::LowerTransit => (ha + 360.0).rem_euclid(360.0) - 180.0,
+        }
+    };
+
+    let refine_bracket = |t_prev: f64,
+                          alt_prev: f64,
+                          ha_prev: f64,
+                          t_curr: f64,
+                          alt_curr: f64,
+                          ha_curr: f64|
+     -> Result<f64, EphemerisError> {
+        let mut a = t_prev;
+        let mut b = t_curr;
+        let mut fa = scalar_of(alt_prev, ha_prev);
+        let mut fb = scalar_of(alt_curr, ha_curr);
+        let mut side = 0i8;
+
+        for _ in 0..50 {
+            if (b - a).abs() < 1e-8 || fb.abs() < 1e-9 {
+                return Ok(b);
+            }
+            let denom = fb - fa;
+            let mut c = if denom.abs() > 1e-15 {
+                (a * fb - b * fa) / denom
+            } else {
+                0.5 * (a + b)
+            };
+            if allow_short_span {
+                let range_end = jd_ut1_start + options.max_search_days;
+                c = c.clamp(jd_ut1_start, range_end);
+            }
+            let (alt_c, ha_c) = eval_at_ut1(c)?;
+            let fc = scalar_of(alt_c, ha_c);
+            if fc.abs() < 1e-9 {
+                return Ok(c);
+            }
+            if (fc > 0.0) == (fb > 0.0) {
+                b = c;
+                fb = fc;
+                if side == -1 {
+                    fa *= 0.5;
+                }
+                side = -1;
+            } else {
+                a = c;
+                fa = fc;
+                if side == 1 {
+                    fb *= 0.5;
+                }
+                side = 1;
+            }
+        }
+
+        Err(EphemerisError::NonConvergence {
+            solver: "rise_trans_illinois".to_owned(),
+            iterations: 50,
+            residual: (b - a).abs(),
+        })
+    };
+
+    // Time-precision bracket refiner for shallow grazing flanks (where the entire visibility
+    // peak may be `< 1e-9°` tall, e.g. polar solstice, so an angular `|f| < 1e-9` cutoff would
+    // stop at the peak instead of resolving the actual crossing). Never called for ordinary
+    // non-grazing crossings, keeping those 0-ULP bit-identical to single `rise_trans`.
+    let refine_bracket_by_time = |t_prev: f64,
+                                  alt_prev: f64,
+                                  ha_prev: f64,
+                                  t_curr: f64,
+                                  alt_curr: f64,
+                                  ha_curr: f64|
+     -> Result<f64, EphemerisError> {
+        let mut a = t_prev;
+        let mut b = t_curr;
+        let mut fa = scalar_of(alt_prev, ha_prev);
+        let mut fb = scalar_of(alt_curr, ha_curr);
+        let mut side = 0i8;
+        let range_end = jd_ut1_start + options.max_search_days;
+
+        for iter in 0..96 {
+            if (b - a).abs() < 1e-8 || fb == 0.0 {
+                return Ok(b);
+            }
+            let denom = fb - fa;
+            let mut c = if iter % 4 != 3 && denom.abs() > 1e-30 {
+                (a * fb - b * fa) / denom
+            } else {
+                0.5 * (a + b)
+            };
+            let lo = a.min(b);
+            let hi = a.max(b);
+            if !(c > lo && c < hi) {
+                c = 0.5 * (a + b);
+            }
+            c = c.clamp(jd_ut1_start, range_end);
+            let (alt_c, ha_c) = eval_at_ut1(c)?;
+            let fc = scalar_of(alt_c, ha_c);
+            if fc == 0.0 {
+                return Ok(c);
+            }
+            if (fc > 0.0) == (fb > 0.0) {
+                b = c;
+                fb = fc;
+                if side == -1 {
+                    fa *= 0.5;
+                }
+                side = -1;
+            } else {
+                a = c;
+                fa = fc;
+                if side == 1 {
+                    fb *= 0.5;
+                }
+                side = 1;
+            }
+        }
+        Ok(0.5 * (a + b))
+    };
+
+    // Coarse step of 0.5 hours (1/48 day) across max_search_days.
+    // For sub-0.01d tail ranges in `rise_trans_in_range`, subdivide into 8 interior substeps
+    // so grazing rise+set peaks inside a short window are never missed and no sample exceeds
+    // `jd_ut1_start + options.max_search_days`.
+    let (step_days, total_steps) = if allow_short_span && options.max_search_days < 0.01 {
+        (options.max_search_days / 8.0, 8_usize)
+    } else {
+        let s = 1.0 / 48.0;
+        (s, ((options.max_search_days / s).ceil() as usize).max(2))
+    };
+    let grid_t = |step: usize| -> f64 {
+        if step == 0 {
+            jd_ut1_start
+        } else {
+            (jd_ut1_start + (step as f64) * step_days).min(jd_ut1_start + options.max_search_days)
+        }
+    };
+
+    let t0 = jd_ut1_start;
+    let (alt0, ha0, dec0_deg, target_alt0_deg) = eval_detailed_at_ut1(t0)?;
+
+    // For inclusive lower-bound range searches (`rise_trans_in_range`), detect a crossing that
+    // lies at `jd_ut1_start` within the Illinois solver's time tolerance (`<= 2e-8` days) or
+    // angular tolerance (`< 1e-9` deg) in the requested crossing direction, so timestamps
+    // returned by `rise_trans` can be reused directly as inclusive range bounds.
+    let is_earth_interior = matches!(
+        body,
+        BodyId::Planet(PlanetId::Earth | PlanetId::EarthMoonBarycenter)
+    );
+    let boundary_angular_gate = if is_earth_interior { 85.0 } else { 1.0e-3 };
+
+    // Adaptive local derivative check at an inclusive range boundary: starts at `5e-8` days
+    // (`4.3 ms`, or `5e-9` days for Earth-interior singularities) so even sub-second grazing
+    // peaks are never stepped over, and widens only if the local residual change is below
+    // `1e-12°` (e.g. a polar star changing solely by nutation/precession). Uses `tan(HA)` for
+    // meridian transits so linear time-domain extrapolation stays exact even right through
+    // near-singular Earth-interior passes where `HA` is tens of degrees within `1e-8` days.
+    let boundary_matches_time_tol =
+        |t_edge: f64, f_edge: f64, forward: bool, is_expected_side: bool| -> Result<bool, EphemerisError> {
+            if !is_expected_side || f_edge.abs() >= boundary_angular_gate {
+                return Ok(false);
+            }
+            let max_span = if forward {
+                options.max_search_days
+            } else {
+                t_edge - t0
+            };
+            if max_span <= 0.0 {
+                return Ok(false);
+            }
+            let is_transit = matches!(
+                event,
+                RiseTransEvent::UpperTransit | RiseTransEvent::LowerTransit
+            );
+            let mut dt_try = if is_earth_interior { 5.0e-9_f64 } else { 5.0e-8_f64 };
+            for _ in 0..6 {
+                let dt = dt_try.min(max_span);
+                let t_probe = if forward {
+                    (t_edge + dt).min(t0 + options.max_search_days)
+                } else {
+                    (t_edge - dt).max(t0)
+                };
+                let dt_actual = if forward {
+                    t_probe - t_edge
+                } else {
+                    t_edge - t_probe
+                };
+                if dt_actual <= 0.0 {
+                    return Ok(false);
+                }
+                let (alt_p, ha_p) = eval_at_ut1(t_probe)?;
+                let fp = scalar_of(alt_p, ha_p);
+                let raw_df = if forward { fp - f_edge } else { f_edge - fp };
+                let df = if is_transit {
+                    (raw_df + 540.0).rem_euclid(360.0) - 180.0
+                } else {
+                    raw_df
+                };
+                if df.abs() < 1.0e-12 && dt < max_span {
+                    dt_try *= 10.0;
+                    continue;
+                }
+                let right_dir = match event {
+                    RiseTransEvent::Rise => df > 0.0,
+                    RiseTransEvent::Set => df < 0.0,
+                    RiseTransEvent::UpperTransit | RiseTransEvent::LowerTransit => {
+                        df > 0.0 && df.abs() < 90.0
+                    }
+                };
+                if !right_dir {
+                    return Ok(false);
+                }
+                if f_edge == 0.0 {
+                    return Ok(true);
+                }
+                if is_transit && fp.abs() < 89.0 {
+                    let u_edge = f_edge.to_radians().tan();
+                    let u_p = fp.to_radians().tan();
+                    let du = if forward { u_p - u_edge } else { u_edge - u_p };
+                    if du > 0.0 {
+                        let slope_u = du / dt_actual;
+                        return Ok((-u_edge / slope_u).abs() <= 2.0e-8);
+                    }
+                }
+                let slope = df / dt_actual;
+                return Ok((-f_edge / slope).abs() <= 2.0e-8);
+            }
+            Ok(false)
         };
 
-        if bracket_found {
-            // Refine bracket [t_prev, t_curr] via the Illinois method
-            let f_scalar = |t: f64| -> Result<f64, EphemerisError> {
-                let (alt_diff, ha) = eval_at_ut1(t)?;
-                Ok(match event {
-                    RiseTransEvent::Rise | RiseTransEvent::Set => alt_diff,
-                    RiseTransEvent::UpperTransit => ha,
-                    RiseTransEvent::LowerTransit => (ha + 360.0).rem_euclid(360.0) - 180.0,
-                })
+    if include_exact_start {
+        let f0 = scalar_of(alt0, ha0);
+        let is_post_or_zero = match event {
+            RiseTransEvent::Rise
+            | RiseTransEvent::UpperTransit
+            | RiseTransEvent::LowerTransit => f0 >= 0.0,
+            RiseTransEvent::Set => f0 <= 0.0,
+        };
+        if boundary_matches_time_tol(t0, f0, true, is_post_or_zero)? {
+            return Ok(Some(t0));
+        }
+    }
+
+    // Track where the fallback linear scan should resume if the fast path already checked prefix steps.
+    let mut resume_step = 1_usize;
+    let mut resume_state = (t0, alt0, ha0, target_alt0_deg);
+
+    // Analytical grid-jump fast path: predicts the exact 30-minute bracket `[k, k+1]` on the
+    // `jd_ut1_start + step / 48` grid and verifies sign change directly, preserving bit-for-bit
+    // identical Illinois brackets while avoiding ~24 coarse evaluations per call.
+    // Explicitly limited to Sun, major planets (Mercury..Pluto), and FixedStars; excludes Moon,
+    // Earth, EarthMoonBarycenter (large topocentric parallax), MinorPlanets (fast NEAs), etc.
+    let body_fast_eligible = matches!(
+        body,
+        BodyId::Planet(
+            PlanetId::Sun
+                | PlanetId::Mercury
+                | PlanetId::Venus
+                | PlanetId::Mars
+                | PlanetId::Jupiter
+                | PlanetId::Saturn
+                | PlanetId::Uranus
+                | PlanetId::Neptune
+                | PlanetId::Pluto
+        ) | BodyId::FixedStar(_)
+    );
+
+    if body_fast_eligible && !(allow_short_span && options.max_search_days < 0.01) && total_steps > 4 {
+        let target_ha_opt: Option<f64> = match event {
+            RiseTransEvent::UpperTransit => Some(0.0),
+            RiseTransEvent::LowerTransit => Some(180.0),
+            RiseTransEvent::Rise | RiseTransEvent::Set => {
+                if options.custom_horizon_alt_deg.is_none() && observer.latitude_deg.abs() <= 62.0 {
+                    let phi_rad = observer.latitude_deg.to_radians();
+                    let dec_rad = dec0_deg.to_radians();
+                    let denom = phi_rad.cos() * dec_rad.cos();
+                    if denom >= 1.0e-6 {
+                        let cos_h = (target_alt0_deg.to_radians().sin()
+                            - phi_rad.sin() * dec_rad.sin())
+                            / denom;
+                        if cos_h.abs() <= 0.96 {
+                            let h_deg = cos_h.acos().to_degrees();
+                            Some(if event == RiseTransEvent::Rise {
+                                -h_deg
+                            } else {
+                                h_deg
+                            })
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+        };
+
+        if let Some(target_ha_deg) = target_ha_opt {
+            let dha_deg = (target_ha_deg - ha0).rem_euclid(360.0);
+            let rate_deg_day = if body == BodyId::Planet(PlanetId::Sun) {
+                360.0
+            } else {
+                360.985_647_366_29
+            };
+            let dt_est_days = dha_deg / rate_deg_day;
+
+            let probe_around = |dt_days: f64,
+                                min_left_step: usize|
+             -> Result<Option<f64>, EphemerisError> {
+                if dt_days > options.max_search_days + 2.0 * step_days {
+                    return Ok(None);
+                }
+                let k_raw = (dt_days / step_days).floor();
+                if !(k_raw >= 1.0 && k_raw.is_finite()) {
+                    return Ok(None);
+                }
+                let k0 = (k_raw as usize).min(total_steps - 1);
+                if k0 < min_left_step {
+                    return Ok(None);
+                }
+
+                let t_a = grid_t(k0);
+                let (alt_a, ha_a) = eval_at_ut1(t_a)?;
+                let t_b = grid_t(k0 + 1);
+                let (alt_b, ha_b) = eval_at_ut1(t_b)?;
+                if is_bracket(alt_a, ha_a, alt_b, ha_b) {
+                    return refine_bracket(t_a, alt_a, ha_a, t_b, alt_b, ha_b).map(Some);
+                }
+
+                let overshot = match event {
+                    RiseTransEvent::Rise => alt_a >= 0.0,
+                    RiseTransEvent::Set => alt_a <= 0.0,
+                    RiseTransEvent::UpperTransit => (0.0..90.0).contains(&ha_a),
+                    RiseTransEvent::LowerTransit => {
+                        let la = (ha_a + 360.0).rem_euclid(360.0) - 180.0;
+                        (0.0..90.0).contains(&la)
+                    }
+                };
+
+                if overshot {
+                    let mut right = (t_a, alt_a, ha_a);
+                    for shift in 1..=3_usize {
+                        if k0 < shift {
+                            break;
+                        }
+                        let kl = k0 - shift;
+                        if kl < min_left_step {
+                            break;
+                        }
+                        let left = if kl == 0 {
+                            (t0, alt0, ha0)
+                        } else {
+                            let tl = grid_t(kl);
+                            let (al, hl) = eval_at_ut1(tl)?;
+                            (tl, al, hl)
+                        };
+                        if is_bracket(left.1, left.2, right.1, right.2) {
+                            return refine_bracket(
+                                left.0, left.1, left.2, right.0, right.1, right.2,
+                            )
+                            .map(Some);
+                        }
+                        right = left;
+                    }
+                } else {
+                    let mut left = (t_b, alt_b, ha_b);
+                    for shift in 2..=4_usize {
+                        let kr = k0 + shift;
+                        if kr > total_steps {
+                            break;
+                        }
+                        let tr = grid_t(kr);
+                        let (ar, hr) = eval_at_ut1(tr)?;
+                        if is_bracket(left.1, left.2, ar, hr) {
+                            return refine_bracket(left.0, left.1, left.2, tr, ar, hr).map(Some);
+                        }
+                        left = (tr, ar, hr);
+                    }
+                }
+                Ok(None)
             };
 
-            let mut a = t_prev;
-            let mut b = t_curr;
-            let mut fa = f_scalar(a)?;
-            let mut fb = f_scalar(b)?;
-            let mut side = 0i8;
-
-            for _ in 0..50 {
-                if (b - a).abs() < 1e-8 || fb.abs() < 1e-9 {
-                    return Ok(Some(b));
-                }
-                let denom = fb - fa;
-                let c = if denom.abs() > 1e-15 {
-                    (a * fb - b * fa) / denom
+            let near_start_or_wrap =
+                dt_est_days < 2.0 * step_days || dt_est_days > 44.0 * step_days;
+            if near_start_or_wrap {
+                // Check prefix steps sequentially first:
+                // - When `dt_est_days < 2/48` (0..1h), scan steps 1..=4 (0..2h) so an event
+                //   estimated just under 1h but actually just over 1h (e.g., bracket `[2, 3]`)
+                //   is found before jumping to the next rotation (~24h).
+                // - When `dt_est_days > 44/48` (22..24h), scan steps 1..=3 (0..1.5h) so a
+                //   wrapped estimate cannot skip an event right after `jd_ut1_start`.
+                let prefix_steps = if dt_est_days < 2.0 * step_days {
+                    4_usize.min(total_steps)
                 } else {
-                    0.5 * (a + b)
+                    3_usize.min(total_steps)
                 };
-                let fc = f_scalar(c)?;
-                if fc.abs() < 1e-9 {
-                    return Ok(Some(c));
+                let (mut tp, mut ap, mut hp, mut targ_p) = (t0, alt0, ha0, target_alt0_deg);
+                for step in 1..=prefix_steps {
+                    let tc = grid_t(step);
+                    let (ac, hc, _, targ_c) = eval_detailed_at_ut1(tc)?;
+                    if is_bracket(ap, hp, ac, hc) {
+                        return refine_bracket(tp, ap, hp, tc, ac, hc).map(Some);
+                    }
+                    tp = tc;
+                    ap = ac;
+                    hp = hc;
+                    targ_p = targ_c;
                 }
-                if (fc > 0.0) == (fb > 0.0) {
-                    b = c;
-                    fb = fc;
-                    if side == -1 {
-                        fa *= 0.5;
-                    }
-                    side = -1;
+                resume_step = prefix_steps + 1;
+                resume_state = (tp, ap, hp, targ_p);
+
+                let dt_next = if dt_est_days < 2.0 * step_days {
+                    (dha_deg + 360.0) / rate_deg_day
                 } else {
-                    a = c;
-                    fa = fc;
-                    if side == 1 {
-                        fb *= 0.5;
+                    dt_est_days
+                };
+                let probe_span = (dt_next + 4.0 * step_days).min(options.max_search_days);
+                if spk_covers_rise_trans_window(spk, time_table, body, jd_ut1_start, probe_span) {
+                    if let Some(t_found) = probe_around(dt_next, prefix_steps)? {
+                        return Ok(Some(t_found));
                     }
-                    side = 1;
+                }
+            } else if dt_est_days > options.max_search_days + 3.0 * step_days {
+                if in_full_cov {
+                    return Ok(None);
+                }
+            } else {
+                let probe_span = (dt_est_days + 4.0 * step_days).min(options.max_search_days);
+                if spk_covers_rise_trans_window(spk, time_table, body, jd_ut1_start, probe_span) {
+                    if let Some(t_found) = probe_around(dt_est_days, 0)? {
+                        return Ok(Some(t_found));
+                    }
+                }
+            }
+        }
+    }
+
+    // Interior altitude-extremum detector for range searches (`allow_short_span == true`):
+    // catches grazing Rise+Set pairs (brief visibility peaks, midnight-sun dips, or near-zenith
+    // custom-horizon passes) whose turning point falls strictly between two same-sign samples.
+    // Bounds `sin(alt_true) - sin(target_alt)` rather than raw `alt_diff`, because `|(sin h)''|`
+    // is uniformly bounded by `ω² ≈ 39.48 / day²` everywhere on the sphere (including ±90°),
+    // and disables curvature pruning for Earth-interior targets (`Earth`, `EarthMoonBarycenter`)
+    // where topocentric parallax curvature can exceed diurnal bounds.
+    let max_sin_curv_opt: Option<f64> = match body {
+        BodyId::Planet(PlanetId::Earth | PlanetId::EarthMoonBarycenter) => None,
+        BodyId::MinorPlanet(_) => Some(1_000.0),
+        _ => Some(200.0),
+    };
+
+    let sin_diff_of = |alt_diff_deg: f64, target_alt_deg: f64| -> f64 {
+        let half_diff_rad = 0.5 * alt_diff_deg.to_radians();
+        let half_sum_rad = (target_alt_deg + 0.5 * alt_diff_deg).to_radians();
+        2.0 * half_diff_rad.sin() * half_sum_rad.cos()
+    };
+
+    let find_grazing_crossing = |t_a: f64,
+                                 alt_a: f64,
+                                 ha_a: f64,
+                                 target_a: f64,
+                                 t_b: f64,
+                                 alt_b: f64,
+                                 ha_b: f64,
+                                 target_b: f64|
+     -> Result<Option<f64>, EphemerisError> {
+        let same_neg = alt_a <= 0.0 && alt_b <= 0.0 && (alt_a < 0.0 || alt_b < 0.0);
+        let same_pos = alt_a >= 0.0 && alt_b >= 0.0 && (alt_a > 0.0 || alt_b > 0.0);
+        if !(same_neg || same_pos) {
+            return Ok(None);
+        }
+        let dt = t_b - t_a;
+        if dt <= 1.0e-9 {
+            return Ok(None);
+        }
+        let sa = sin_diff_of(alt_a, target_a);
+        let sb = sin_diff_of(alt_b, target_b);
+        if let Some(max_curv) = max_sin_curv_opt {
+            let max_sin_delta = 0.5 * max_curv * dt * dt;
+            // Necessary condition by Rolle/Taylor's theorem for an interior extremum to reach 0;
+            // valid uniformly up to ±90° zenith/nadir while rejecting normal steep crossings in 0 evals.
+            if sa.abs().min(sb.abs()) > max_sin_delta || (sb - sa).abs() > max_sin_delta {
+                return Ok(None);
+            }
+        }
+
+        let seek_max = same_neg;
+        let phi_inv = 0.5 * (5.0_f64.sqrt() - 1.0);
+        let mut lo = t_a;
+        let mut hi = t_b;
+        let mut s_lo = sa;
+        let mut s_hi = sb;
+        let mut c = hi - phi_inv * (hi - lo);
+        let mut d = lo + phi_inv * (hi - lo);
+        let (mut yc, mut hac, _, mut tc_alt) = eval_detailed_at_ut1(c)?;
+        let (mut yd, mut had, _, mut td_alt) = eval_detailed_at_ut1(d)?;
+        let mut sc = sin_diff_of(yc, tc_alt);
+        let mut sd = sin_diff_of(yd, td_alt);
+
+        // Localize the true interior extremum (highest peak or deepest trough) rather than
+        // stopping on the first barely-positive sample, so Rise and Set refinements always
+        // stay cleanly separated on opposite flanks of the extremum.
+        let mut best: (f64, f64, f64) = if (seek_max && yc >= yd) || (!seek_max && yc <= yd) {
+            (c, yc, hac)
+        } else {
+            (d, yd, had)
+        };
+
+        for _ in 0..48 {
+            if (seek_max && yc > best.1) || (!seek_max && yc < best.1) {
+                best = (c, yc, hac);
+            }
+            if (seek_max && yd > best.1) || (!seek_max && yd < best.1) {
+                best = (d, yd, had);
+            }
+
+            let w = hi - lo;
+            if w < 1.0e-7 {
+                break;
+            }
+            let has_crossed = (seek_max && best.1 > 0.0) || (!seek_max && best.1 < 0.0);
+            if !has_crossed {
+                if let Some(max_curv) = max_sin_curv_opt {
+                    let margin_sin = 0.25 * max_curv * w * w;
+                    if seek_max {
+                        let best_s = s_lo.max(s_hi).max(sc).max(sd);
+                        if best_s + margin_sin < 0.0 {
+                            return Ok(None);
+                        }
+                    } else {
+                        let best_s = s_lo.min(s_hi).min(sc).min(sd);
+                        if best_s - margin_sin > 0.0 {
+                            return Ok(None);
+                        }
+                    }
                 }
             }
 
-            return Err(EphemerisError::NonConvergence {
-                solver: "rise_trans_illinois".to_owned(),
-                iterations: 50,
-                residual: (b - a).abs(),
-            });
+            let keep_left = if seek_max { yc > yd } else { yc < yd };
+            if keep_left {
+                hi = d;
+                s_hi = sd;
+                d = c;
+                yd = yc;
+                had = hac;
+                td_alt = tc_alt;
+                sd = sc;
+                c = hi - phi_inv * (hi - lo);
+                let (ac, hc, _, ta) = eval_detailed_at_ut1(c)?;
+                yc = ac;
+                hac = hc;
+                tc_alt = ta;
+                sc = sin_diff_of(yc, tc_alt);
+            } else {
+                lo = c;
+                s_lo = sc;
+                c = d;
+                yc = yd;
+                hac = had;
+                tc_alt = td_alt;
+                sc = sd;
+                d = lo + phi_inv * (hi - lo);
+                let (ad, hd, _, ta) = eval_detailed_at_ut1(d)?;
+                yd = ad;
+                had = hd;
+                td_alt = ta;
+                sd = sin_diff_of(yd, td_alt);
+            }
+        }
+
+        let (t_ext, alt_ext, ha_ext) = best;
+        if (seek_max && alt_ext <= 0.0) || (!seek_max && alt_ext >= 0.0) {
+            return Ok(None);
+        }
+
+        match (seek_max, event) {
+            (true, RiseTransEvent::Rise) if alt_a < 0.0 => {
+                refine_bracket_by_time(t_a, alt_a, ha_a, t_ext, alt_ext, ha_ext).map(Some)
+            }
+            (true, RiseTransEvent::Set) if alt_b <= 0.0 => {
+                refine_bracket_by_time(t_ext, alt_ext, ha_ext, t_b, alt_b, ha_b).map(Some)
+            }
+            (false, RiseTransEvent::Set) if alt_a > 0.0 => {
+                refine_bracket_by_time(t_a, alt_a, ha_a, t_ext, alt_ext, ha_ext).map(Some)
+            }
+            (false, RiseTransEvent::Rise) if alt_b >= 0.0 => {
+                refine_bracket_by_time(t_ext, alt_ext, ha_ext, t_b, alt_b, ha_b).map(Some)
+            }
+            _ => Ok(None),
+        }
+    };
+
+    let (mut t_prev, mut alt_prev, mut ha_prev, mut target_prev) = resume_state;
+
+    for step in resume_step..=total_steps {
+        let t_curr = grid_t(step);
+        let (alt_curr, ha_curr, _, target_curr) = eval_detailed_at_ut1(t_curr)?;
+
+        if is_bracket(alt_prev, ha_prev, alt_curr, ha_curr) {
+            if allow_short_span && matches!(event, RiseTransEvent::Rise | RiseTransEvent::Set) {
+                let mut a_t = t_prev;
+                let mut a_alt = alt_prev;
+                let mut a_ha = ha_prev;
+                let mut a_target = target_prev;
+                let mut b_t = t_curr;
+                let mut b_alt = alt_curr;
+                let mut b_ha = ha_curr;
+                let mut grazing_adjusted = false;
+
+                // Guard 1 (lower endpoint): if `a_alt` is near zero and moving AWAY from zero
+                // (e.g., grazing Sunrise with `a_alt = +1e-10` reused as `jd_ut1_start` while
+                // searching for Sunset), advance `a` into the interior peak/trough so Illinois
+                // cannot collapse Sunset onto Sunrise.
+                if a_alt.abs() < 1.0e-4 && (b_t - a_t) > 1.0e-9 {
+                    let dt_init = (5.0e-8_f64).min(0.25 * (b_t - a_t));
+                    let t_fwd = a_t + dt_init;
+                    let (alt_f, ha_f, _, target_f) = eval_detailed_at_ut1(t_fwd)?;
+                    let moving_away = match event {
+                        RiseTransEvent::Set => alt_f > a_alt,
+                        RiseTransEvent::Rise => alt_f < a_alt,
+                        _ => false,
+                    };
+                    if moving_away {
+                        grazing_adjusted = true;
+                        let base_t = a_t;
+                        a_t = t_fwd;
+                        a_alt = alt_f;
+                        a_ha = ha_f;
+                        a_target = target_f;
+                        let mut dt_step = dt_init * 4.0;
+                        for _ in 0..10 {
+                            if a_alt.abs() >= 1.0e-5 {
+                                break;
+                            }
+                            let t_next = base_t + dt_step;
+                            if t_next >= b_t {
+                                break;
+                            }
+                            let (alt_n, ha_n, _, target_n) = eval_detailed_at_ut1(t_next)?;
+                            let crossed = match event {
+                                RiseTransEvent::Set => alt_n <= 0.0,
+                                RiseTransEvent::Rise => alt_n >= 0.0,
+                                _ => false,
+                            };
+                            if crossed {
+                                b_t = t_next;
+                                b_alt = alt_n;
+                                b_ha = ha_n;
+                                break;
+                            }
+                            let deeper = match event {
+                                RiseTransEvent::Set => alt_n > a_alt,
+                                RiseTransEvent::Rise => alt_n < a_alt,
+                                _ => false,
+                            };
+                            if deeper {
+                                a_t = t_next;
+                                a_alt = alt_n;
+                                a_ha = ha_n;
+                                a_target = target_n;
+                                dt_step *= 4.0;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                // Guard 2 (upper endpoint): guard against a grazing opposite-direction crossing
+                // landing right on `b_t` with near-zero `b_alt` (e.g., Sunset with `b_alt = +1e-10`
+                // reused as `jd_ut1_end` while searching for Rise). Only replace `b_t` when the
+                // probe confirms an opposite-direction crossing (`alt_b > b_alt` for Rise or
+                // `alt_b < b_alt` for Set), preserving exact single-call brackets for ordinary crossings.
+                if b_alt.abs() < 1.0e-4 && (b_t - a_t) > 1.0e-9 {
+                    let t_back = b_t - (5.0e-8_f64).min(0.25 * (b_t - a_t));
+                    let (alt_b, ha_b, _, target_b) = eval_detailed_at_ut1(t_back)?;
+                    match event {
+                        RiseTransEvent::Rise => {
+                            if alt_b > b_alt {
+                                return refine_bracket_by_time(
+                                    a_t, a_alt, a_ha, t_back, alt_b, ha_b,
+                                )
+                                .map(Some);
+                            }
+                            if alt_b < 0.0 {
+                                if let Some(t_g) = find_grazing_crossing(
+                                    a_t, a_alt, a_ha, a_target, t_back, alt_b, ha_b, target_b,
+                                )? {
+                                    return Ok(Some(t_g));
+                                }
+                            }
+                        }
+                        RiseTransEvent::Set => {
+                            if alt_b < b_alt {
+                                return refine_bracket_by_time(
+                                    a_t, a_alt, a_ha, t_back, alt_b, ha_b,
+                                )
+                                .map(Some);
+                            }
+                            if alt_b > 0.0 {
+                                if let Some(t_g) = find_grazing_crossing(
+                                    a_t, a_alt, a_ha, a_target, t_back, alt_b, ha_b, target_b,
+                                )? {
+                                    return Ok(Some(t_g));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+
+                let shallow_slope = b_t > a_t && ((b_alt - a_alt) / (b_t - a_t)).abs() < 1.0;
+                if grazing_adjusted || shallow_slope {
+                    return refine_bracket_by_time(a_t, a_alt, a_ha, b_t, b_alt, b_ha).map(Some);
+                }
+                return refine_bracket(a_t, a_alt, a_ha, b_t, b_alt, b_ha).map(Some);
+            }
+            return refine_bracket(t_prev, alt_prev, ha_prev, t_curr, alt_curr, ha_curr).map(Some);
+        }
+
+        if allow_short_span && matches!(event, RiseTransEvent::Rise | RiseTransEvent::Set) {
+            if let Some(t_grazing) = find_grazing_crossing(
+                t_prev,
+                alt_prev,
+                ha_prev,
+                target_prev,
+                t_curr,
+                alt_curr,
+                ha_curr,
+                target_curr,
+            )? {
+                return Ok(Some(t_grazing));
+            }
+        } else if allow_short_span
+            && matches!(
+                event,
+                RiseTransEvent::UpperTransit | RiseTransEvent::LowerTransit
+            )
+        {
+            // Subdivide ambiguous meridian-crossing intervals where topocentric HA sweeps rapidly
+            // (e.g., EarthMoonBarycenter passing inside Earth's radius with |ΔHA| > 90° in 30 min).
+            let fa = scalar_of(alt_prev, ha_prev);
+            let fb = scalar_of(alt_curr, ha_curr);
+            let d_ang = (fb - fa + 540.0).rem_euclid(360.0) - 180.0;
+            if d_ang.abs() > 45.0 {
+                // LIFO stack pushing right then left guarantees chronological left-to-right DFS.
+                let mut stack = vec![(t_prev, alt_prev, ha_prev, t_curr, alt_curr, ha_curr, 0_u8)];
+                while let Some((ta, aa, haa, tb, ab, hab, depth)) = stack.pop() {
+                    if is_bracket(aa, haa, ab, hab) {
+                        return refine_bracket(ta, aa, haa, tb, ab, hab).map(Some);
+                    }
+                    let s_a = scalar_of(aa, haa);
+                    let s_b = scalar_of(ab, hab);
+                    let step_ang = (s_b - s_a + 540.0).rem_euclid(360.0) - 180.0;
+                    if (tb - ta) <= 1.0e-8 {
+                        if s_a < 0.0 && s_b >= 0.0 && step_ang > 0.0 {
+                            return Ok(Some(0.5 * (ta + tb)));
+                        }
+                        continue;
+                    }
+                    if depth < 24 && (depth == 0 || step_ang.abs() > 45.0) {
+                        let tm = 0.5 * (ta + tb);
+                        let (am, ham) = eval_at_ut1(tm)?;
+                        stack.push((tm, am, ham, tb, ab, hab, depth + 1));
+                        stack.push((ta, aa, haa, tm, am, ham, depth + 1));
+                    }
+                }
+            }
         }
 
         t_prev = t_curr;
         alt_prev = alt_curr;
         ha_prev = ha_curr;
+        target_prev = target_curr;
+    }
+
+    // Symmetric inclusive upper-bound check for `rise_trans_in_range`: if a returned event
+    // timestamp lies slightly before true zero within the solver's time precision and is passed
+    // as `jd_ut1_end`, include it at `t_prev == jd_ut1_end`.
+    if allow_short_span {
+        let f_end = scalar_of(alt_prev, ha_prev);
+        let is_pre_or_zero = match event {
+            RiseTransEvent::Rise
+            | RiseTransEvent::UpperTransit
+            | RiseTransEvent::LowerTransit => f_end <= 0.0,
+            RiseTransEvent::Set => f_end >= 0.0,
+        };
+        if boundary_matches_time_tol(t_prev, f_end, false, is_pre_or_zero)? {
+            return Ok(Some(t_prev));
+        }
     }
 
     Ok(None)
+}
+
+/// Step advance (2 hours = `1/12` day) used between consecutive occurrences of the same event
+/// type in [`rise_trans_in_range`].
+pub const RISE_TRANS_RANGE_ADVANCE_DAYS: f64 = 1.0 / 12.0;
+
+/// Finds all occurrences (`JD_UT1`) of `events` for `body` at `observer` inside
+/// `[jd_ut1_start, jd_ut1_end]`, sorted chronologically.
+///
+/// Each returned occurrence for a given `event` matches calling [`rise_trans`] with `options`
+/// (with `max_search_days = jd_ut1_end - search_start` whenever `remaining >= 0.01`, or a
+/// bounded `[search_start, jd_ut1_end]` tail scan when `remaining < 0.01` so no sample exceeds
+/// `jd_ut1_end`), plus two range-specific safeguards:
+/// - inclusive range endpoints (detecting crossings at `jd_ut1_start` / `jd_ut1_end` within the
+///   solver's precision so returned timestamps can be reused directly as bounds), and
+/// - interior altitude-extremum refinement for grazing `Rise`/`Set` pairs falling between grid
+///   samples.
+///
+/// Consecutive occurrences of the same `event` advance `search_start` by
+/// `RISE_TRANS_RANGE_ADVANCE_DAYS` (`prev_jd_ut1 + 1.0 / 12.0`).
+#[allow(clippy::too_many_arguments)]
+pub fn rise_trans_in_range(
+    spk: &dyn SpkSource,
+    time_table: &TimeTable,
+    body: BodyId,
+    observer: Observer,
+    jd_ut1_start: f64,
+    jd_ut1_end: f64,
+    events: &[RiseTransEvent],
+    options: RiseTransOptions,
+) -> Result<Vec<RiseTransOccurrence>, EphemerisError> {
+    if !jd_ut1_start.is_finite()
+        || !jd_ut1_end.is_finite()
+        || jd_ut1_end < jd_ut1_start
+        || (jd_ut1_end - jd_ut1_start) > 36_525.0
+        || !options.pressure_hpa.is_finite()
+        || !options.temperature_c.is_finite()
+        || options
+            .custom_horizon_alt_deg
+            .is_some_and(|a| !a.is_finite() || !(-90.0..=90.0).contains(&a))
+    {
+        return Err(EphemerisError::InvalidInput {
+            message: format!(
+                "Invalid rise_trans_in_range bounds or options: start={jd_ut1_start}, end={jd_ut1_end}"
+            ),
+        });
+    }
+    if events.is_empty() || jd_ut1_end == jd_ut1_start {
+        return Ok(Vec::new());
+    }
+
+    let mut unique_events: Vec<RiseTransEvent> = Vec::with_capacity(events.len().min(4));
+    for &ev in events {
+        if !unique_events.contains(&ev) {
+            unique_events.push(ev);
+        }
+    }
+
+    let mut out: Vec<RiseTransOccurrence> = Vec::new();
+    for ev in unique_events {
+        let mut cursor = jd_ut1_start;
+        let mut is_first = true;
+        while cursor < jd_ut1_end {
+            let remaining = jd_ut1_end - cursor;
+            let step_opts = RiseTransOptions {
+                max_search_days: remaining,
+                ..options
+            };
+            match rise_trans_inner(
+                spk,
+                time_table,
+                body,
+                observer,
+                cursor,
+                ev,
+                step_opts,
+                true,
+                is_first,
+            )? {
+                Some(t_ev) if t_ev <= jd_ut1_end + 2.0e-8 => {
+                    let t_clamped = t_ev.clamp(jd_ut1_start, jd_ut1_end);
+                    out.push(RiseTransOccurrence {
+                        event: ev,
+                        jd_ut1: t_clamped,
+                    });
+                    is_first = false;
+                    let next_cursor = t_clamped + RISE_TRANS_RANGE_ADVANCE_DAYS;
+                    if next_cursor <= cursor {
+                        break;
+                    }
+                    cursor = next_cursor;
+                }
+                _ => break,
+            }
+        }
+    }
+
+    let event_rank = |e: RiseTransEvent| -> u8 {
+        match e {
+            RiseTransEvent::Rise => 0,
+            RiseTransEvent::UpperTransit => 1,
+            RiseTransEvent::Set => 2,
+            RiseTransEvent::LowerTransit => 3,
+        }
+    };
+    out.sort_by(|a, b| {
+        a.jd_ut1
+            .total_cmp(&b.jd_ut1)
+            .then_with(|| event_rank(a.event).cmp(&event_rank(b.event)))
+    });
+    Ok(out)
 }

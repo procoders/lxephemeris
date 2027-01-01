@@ -1445,6 +1445,51 @@ class TestLxEphemerisPy(unittest.TestCase):
         narrow_c = lxephemeris.houses_armc(340.82, 23.44, 69.65, "L", include_speed=False).cusps_deg
         self.assertEqual(lxephemeris.house_of_lon(narrow_c[1] - 0.009, narrow_c, 0.01), 2)
 
+    def test_21_heliacal_events_filter_and_rise_trans_in_range(self) -> None:
+        """Verify heliacal_phenomena(events=...) filtering and rise_trans_in_range."""
+        jd_start = lxephemeris.julday(2025, 1, 1, 0.0, "gregorian")
+        full = self.kernel_engine.heliacal_phenomena("Sirius", jd_start, 51.5, -0.1, max_search_days=400.0)
+        only_rise = self.kernel_engine.heliacal_phenomena(
+            "Sirius", jd_start, 51.5, -0.1, max_search_days=400.0, events=["heliacal_rise"]
+        )
+        only_set = self.kernel_engine.heliacal_phenomena(
+            "Sirius", jd_start, 51.5, -0.1, max_search_days=400.0, events=["heliacal_set"]
+        )
+        self.assertEqual(only_rise.heliacal_rise_jd_ut1, full.heliacal_rise_jd_ut1)
+        self.assertIsNone(only_rise.morning_set_jd_ut1)
+        self.assertIsNone(only_rise.evening_rise_jd_ut1)
+        self.assertIsNone(only_rise.heliacal_set_jd_ut1)
+        self.assertEqual(only_set.heliacal_set_jd_ut1, full.heliacal_set_jd_ut1)
+        self.assertIsNone(only_set.heliacal_rise_jd_ut1)
+        self.assertIsNone(only_set.morning_set_jd_ut1)
+        self.assertIsNone(only_set.evening_rise_jd_ut1)
+
+        # Invalid event name rejected
+        with self.assertRaises(lxephemeris.LxEphemerisError):
+            self.kernel_engine.heliacal_phenomena("Sirius", jd_start, 51.5, -0.1, events=["bogus"])
+
+        # rise_trans_in_range matches single-call rise_trans bit-for-bit
+        jd_end = jd_start + 5.0
+        occs = self.kernel_engine.rise_trans_in_range(
+            "Sun", ["rise", "set", "upper_transit"], jd_start, jd_end, 51.5074, -0.1278
+        )
+        self.assertEqual(len(occs), 15)
+        for i in range(1, len(occs)):
+            self.assertLessEqual(occs[i - 1].jd_ut1, occs[i].jd_ut1)
+        for ev in ("rise", "set", "upper_transit"):
+            stream = [o.jd_ut1 for o in occs if o.event == ev]
+            cursor = jd_start
+            expected = []
+            while cursor < jd_end:
+                t = self.kernel_engine.rise_trans(
+                    "Sun", ev, cursor, 51.5074, -0.1278, max_search_days=max(jd_end - cursor, 0.01)
+                )
+                if t is None or t > jd_end:
+                    break
+                expected.append(t)
+                cursor = t + 1.0 / 12.0
+            self.assertEqual(stream, expected)
+
 
 if __name__ == "__main__":
     unittest.main()

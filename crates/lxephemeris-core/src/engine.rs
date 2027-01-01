@@ -15,8 +15,8 @@ use crate::aspects::{
 use crate::astrometry::{
     apply_aberration_and_deflection_icrf, azalt, azalt_from_ecliptic, azalt_rev,
     calc_body_in_moment, eval_spk_target_vector_au_seeded, resolve_spk_target, rise_trans,
-    time_equation_days, AtmosphereParams, CalcResult, HorizontalCoords, RiseTransEvent,
-    RiseTransOptions, C_KM_S,
+    rise_trans_in_range, time_equation_days, AtmosphereParams, CalcResult, HorizontalCoords,
+    RiseTransEvent, RiseTransOccurrence, RiseTransOptions, C_KM_S,
 };
 use crate::ayanamsa::{eval_ayanamsa, AyanamsaValue};
 use crate::eclipses::{
@@ -39,7 +39,10 @@ use crate::frame::{
     vec_add, vec_dot, vec_norm, vec_scale, vec_sub, EclNutInfo, FrameTransform, SphericalState,
     Vec3,
 };
-use crate::heliacal::{heliacal_phenomena, HeliacalOptions, HeliacalResult};
+use crate::heliacal::{
+    heliacal_phenomena, heliacal_phenomena_with_events, HeliacalEvent, HeliacalOptions,
+    HeliacalResult,
+};
 use crate::houses::{
     calc_houses, calc_houses_in_moment, gauquelin_sectors, house_pos, houses_armc,
     houses_armc_with_context, GauquelinResult, HouseContext, HouseOptions, HousesResult,
@@ -975,6 +978,22 @@ impl Engine {
         }
     }
 
+    /// Returns `true` when batch work is large enough to amortize Rayon pool synchronization
+    /// overhead on wall-clock and CPU time.
+    ///
+    /// Small batches (e.g., `< 32` single-body epochs, `< 4` epochs with `<= 15` bodies, or when
+    /// `max_threads <= 1`) execute inline on the calling thread, eliminating multi-thread wakeup
+    /// and spin-wait CPU overhead, while multi-body workloads (such as `15` epochs × `10` planets
+    /// or `2+` epochs × `68` minor bodies) still run in parallel.
+    #[inline]
+    fn should_use_parallel_pool(&self, epoch_count: usize, bodies_per_epoch: usize) -> bool {
+        if cfg!(target_arch = "wasm32") || self.config.max_threads.is_some_and(|n| n <= 1) {
+            return false;
+        }
+        let work_items = epoch_count.saturating_mul(bodies_per_epoch.max(1));
+        (epoch_count >= 4 && work_items >= 32) || (epoch_count >= 2 && work_items >= 64)
+    }
+
     /// Evaluates `bodies` across `epochs` in parallel using the engine's private Rayon pool
     /// (atomic mode: fails fast if any epoch/body fails).
     pub fn calc_batch(
@@ -987,7 +1006,7 @@ impl Engine {
             Origin::Topocentric(o) => Some(o),
             _ => None,
         };
-        if epochs.len() <= 2 || cfg!(target_arch = "wasm32") {
+        if !self.should_use_parallel_pool(epochs.len(), bodies.len()) {
             epochs
                 .iter()
                 .map(|&ep| {
@@ -1047,7 +1066,7 @@ impl Engine {
             }
         };
 
-        if epochs.len() <= 2 || cfg!(target_arch = "wasm32") {
+        if !self.should_use_parallel_pool(epochs.len(), bodies.len()) {
             Ok(epochs.iter().map(|&ep| eval_epoch(ep)).collect())
         } else if let Ok(pool) = self.get_thread_pool() {
             Ok(pool.install(|| epochs.par_iter().map(|&ep| eval_epoch(ep)).collect()))
@@ -1163,6 +1182,61 @@ impl Engine {
         )
     }
 
+    /// Finds all rise, set, or meridian transit occurrences (`JD_UT1`) of `body` at `observer`
+    /// within `[start_input, end_input]`, sorted chronologically.
+    ///
+    /// For each event type in `events`, the first occurrence matches [`Engine::rise_trans`]
+    /// starting at `start_input` (resolved to `JD_UT1`), and each subsequent occurrence of the
+    /// same event matches [`Engine::rise_trans`] starting at
+    /// `prev_jd_ut1 + crate::astrometry::RISE_TRANS_RANGE_ADVANCE_DAYS` (`+2 hours`).
+    pub fn rise_trans_in_range(
+        &self,
+        body: BodyId,
+        observer: Observer,
+        start_input: TimeInput,
+        end_input: TimeInput,
+        events: &[RiseTransEvent],
+        options: RiseTransOptions,
+    ) -> Result<Vec<RiseTransOccurrence>, EphemerisError> {
+        let (ut1_start, _, _, _) = self.time_table.resolve_scales(start_input, Some(observer));
+        let (ut1_end, _, _, _) = self.time_table.resolve_scales(end_input, Some(observer));
+        rise_trans_in_range(
+            self.spk(),
+            &self.time_table,
+            body,
+            observer,
+            ut1_start.jd_f64(),
+            ut1_end.jd_f64(),
+            events,
+            options,
+        )
+    }
+
+    /// Finds all rise, set, or meridian transit occurrences within `[start_input, end_input]`
+    /// explicitly using the fileless analytical [`MoshierAnalyticBackend`] (`SEFLG_MOSEPH`).
+    pub fn rise_trans_in_range_moshier(
+        &self,
+        body: BodyId,
+        observer: Observer,
+        start_input: TimeInput,
+        end_input: TimeInput,
+        events: &[RiseTransEvent],
+        options: RiseTransOptions,
+    ) -> Result<Vec<RiseTransOccurrence>, EphemerisError> {
+        let (ut1_start, _, _, _) = self.time_table.resolve_scales(start_input, Some(observer));
+        let (ut1_end, _, _, _) = self.time_table.resolve_scales(end_input, Some(observer));
+        rise_trans_in_range(
+            &self.moshier,
+            &self.time_table,
+            body,
+            observer,
+            ut1_start.jd_f64(),
+            ut1_end.jd_f64(),
+            events,
+            options,
+        )
+    }
+
     /// Computes annual heliacal rising and setting phenomena (`heliacal_rise_jd_ut1`, `morning_set_jd_ut1`,
     /// `evening_rise_jd_ut1`, `heliacal_set_jd_ut1`) for `body` (`FixedStar`, `Planet`, or `MinorPlanet`)
     /// using Bradley Schaefer's visibility model (`R6.3`).
@@ -1183,6 +1257,27 @@ impl Engine {
         )
     }
 
+    /// Computes selected (or all, when `events == None`) annual heliacal phenomena for `body`
+    /// using Bradley Schaefer's visibility model (`R6.3`). Unrequested event fields are `None`.
+    pub fn heliacal_phenomena_with_events(
+        &self,
+        body: BodyId,
+        start_jd_ut1: f64,
+        observer: Observer,
+        options: HeliacalOptions,
+        events: Option<&[HeliacalEvent]>,
+    ) -> Result<HeliacalResult, EphemerisError> {
+        heliacal_phenomena_with_events(
+            self.spk(),
+            &self.time_table,
+            body,
+            start_jd_ut1,
+            observer,
+            options,
+            events,
+        )
+    }
+
     /// Computes annual heliacal rising and setting phenomena explicitly using the fileless analytical
     /// [`MoshierAnalyticBackend`] (`SEFLG_MOSEPH`).
     pub fn heliacal_phenomena_moshier(
@@ -1199,6 +1294,27 @@ impl Engine {
             start_jd_ut1,
             observer,
             options,
+        )
+    }
+
+    /// Computes selected (or all, when `events == None`) annual heliacal phenomena explicitly
+    /// using the fileless analytical [`MoshierAnalyticBackend`] (`SEFLG_MOSEPH`).
+    pub fn heliacal_phenomena_with_events_moshier(
+        &self,
+        body: BodyId,
+        start_jd_ut1: f64,
+        observer: Observer,
+        options: HeliacalOptions,
+        events: Option<&[HeliacalEvent]>,
+    ) -> Result<HeliacalResult, EphemerisError> {
+        heliacal_phenomena_with_events(
+            &self.moshier,
+            &self.time_table,
+            body,
+            start_jd_ut1,
+            observer,
+            options,
+            events,
         )
     }
 
@@ -1272,7 +1388,7 @@ impl Engine {
         observer: Observer,
         options: HouseOptions,
     ) -> Result<Vec<HousesResult>, EphemerisError> {
-        if epochs.len() <= 2 || cfg!(target_arch = "wasm32") {
+        if !self.should_use_parallel_pool(epochs.len(), 1) {
             epochs
                 .iter()
                 .map(|&ep| self.houses(ep, observer, options))

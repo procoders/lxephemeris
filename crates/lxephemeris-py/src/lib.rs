@@ -16,12 +16,13 @@ use lxephemeris_core::{
     revjul as core_revjul, star_info as core_star_info, AbMode, AspectPreset, AtmosphereParams,
     AyanamsaModel, AyanamsaValue, BodyId, CalcOptions, CalcResult, CalendarKind,
     DeclinationExtremumEvent, DeclinationExtremumKind, DeltaTInfo, DiscMode, EclNutInfo,
-    EclipseOptions, Engine, EngineConfig, EphemerisError, Equinox, HeliacalOptions, HeliacalResult,
-    HipId, HorizontalCoords, HouseContext, HouseOptions, HouseSystem, HousesResult, HypotheticalId,
-    LongitudeCrossingEvent, LunarEclipseInfo, LunarOccultationInfo as CoreLunarOccultationInfo,
-    LunarPhaseEvent, LunarPhaseKind, LunarPhaseSummary, LunarPointId, MpcNumber,
-    NodesApsidesResult, NutationMode, Observer, OccultationKind, Origin, ParanEvent, ParanOptions,
-    Plane, PlanetId, PolarPolicy, RiseTransEvent, RiseTransOptions, SeasonsOfYear,
+    EclipseOptions, Engine, EngineConfig, EphemerisError, Equinox, HeliacalEvent, HeliacalOptions,
+    HeliacalResult, HipId, HorizontalCoords, HouseContext, HouseOptions, HouseSystem,
+    HousesResult, HypotheticalId, LongitudeCrossingEvent, LunarEclipseInfo,
+    LunarOccultationInfo as CoreLunarOccultationInfo, LunarPhaseEvent, LunarPhaseKind,
+    LunarPhaseSummary, LunarPointId, MpcNumber, NodesApsidesResult, NutationMode, Observer,
+    OccultationKind, Origin, ParanEvent, ParanOptions, Plane, PlanetId, PolarPolicy,
+    RiseTransEvent, RiseTransOccurrence, RiseTransOptions, SeasonsOfYear,
     ShadowEnlargementRule, SiderealTimeInfo, SolarEclipseInfo, SolarTermEvent, SplitJd,
     StarMetadata, StationEvent, StationKind, TimeInput, Zodiac, MINOR_BODIES_68,
     SE_NODBIT_FOPOINT, SE_NODBIT_MEAN, SE_NODBIT_OSCU, SE_NODBIT_OSCU_BAR,
@@ -1312,6 +1313,43 @@ impl From<StarMetadata> for PyStarMetadata {
             plx_mas: s.plx_mas,
             rv_kms: s.rv_kms,
             rv_missing: s.rv_missing,
+        }
+    }
+}
+
+/// Single horizon or meridian crossing returned by `Engine.rise_trans_in_range`.
+#[pyclass(name = "RiseTransOccurrence", frozen)]
+#[derive(Debug, Clone, Serialize)]
+pub struct PyRiseTransOccurrence {
+    #[pyo3(get)]
+    pub event: String,
+    #[pyo3(get)]
+    pub jd_ut1: f64,
+}
+
+#[pymethods]
+impl PyRiseTransOccurrence {
+    pub fn to_dict(&self, py: Python<'_>) -> PyResult<PyObject> {
+        serialize_to_attr_dict(py, self)
+    }
+
+    pub fn to_json(&self) -> PyResult<String> {
+        serde_json::to_string(self).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "RiseTransOccurrence(event='{}', jd_ut1={:.8})",
+            self.event, self.jd_ut1
+        )
+    }
+}
+
+impl From<RiseTransOccurrence> for PyRiseTransOccurrence {
+    fn from(o: RiseTransOccurrence) -> Self {
+        Self {
+            event: o.event.as_str().to_owned(),
+            jd_ut1: o.jd_ut1,
         }
     }
 }
@@ -2876,10 +2914,8 @@ impl PyEngine {
             .map_err(ephemeris_err_to_pyerr)?;
         let t_in = parse_time_input(scale, jd1, jd2).map_err(ephemeris_err_to_pyerr)?;
         let engine = self.get_engine()?;
-        let moment = engine
-            .at(t_in, Some(obs))
-            .map_err(ephemeris_err_to_pyerr)?;
-        let jd_ut1_start = moment.center().ut1.jd_f64();
+        let (ut1, _, _, _) = engine.time_table().resolve_scales(t_in, Some(obs));
+        let jd_ut1_start = ut1.jd_f64();
         let ev = match event.trim().to_ascii_lowercase().as_str() {
             "rise" => RiseTransEvent::Rise,
             "set" => RiseTransEvent::Set,
@@ -2905,8 +2941,59 @@ impl PyEngine {
         Ok(res)
     }
 
+    /// Searches for all rise, set, or meridian transit occurrences (`JD_UT1`) within
+    /// `[start_jd, end_jd]`, sorted chronologically.
+    ///
+    /// For each event in `events`, the first occurrence matches `rise_trans` starting at
+    /// `start_jd` (resolved to `JD_UT1`), and each subsequent occurrence of the same event
+    /// matches `rise_trans` starting at `prev_jd_ut1 + 1.0 / 12.0` (`+2 hours`).
+    #[pyo3(signature = (body, events, start_jd, end_jd, latitude_deg, longitude_deg, scale="UT1", altitude_m=0.0, custom_horizon_alt_deg=None, disc_mode="upper_limb", pressure_hpa=1013.25, temperature_c=15.0))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn rise_trans_in_range(
+        &self,
+        py: Python<'_>,
+        body: &str,
+        events: Vec<String>,
+        start_jd: f64,
+        end_jd: f64,
+        latitude_deg: f64,
+        longitude_deg: f64,
+        scale: &str,
+        altitude_m: f64,
+        custom_horizon_alt_deg: Option<f64>,
+        disc_mode: &str,
+        pressure_hpa: f64,
+        temperature_c: f64,
+    ) -> PyResult<Vec<PyRiseTransOccurrence>> {
+        let bid = parse_body_id(body).map_err(ephemeris_err_to_pyerr)?;
+        let obs = Observer::new(latitude_deg, longitude_deg, altitude_m)
+            .map_err(ephemeris_err_to_pyerr)?;
+        let t_start = parse_time_input(scale, start_jd, 0.0).map_err(ephemeris_err_to_pyerr)?;
+        let t_end = parse_time_input(scale, end_jd, 0.0).map_err(ephemeris_err_to_pyerr)?;
+        let ev_list: Vec<RiseTransEvent> = events
+            .iter()
+            .map(|e| e.parse::<RiseTransEvent>())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(ephemeris_err_to_pyerr)?;
+        let dm = parse_disc_mode(disc_mode).map_err(ephemeris_err_to_pyerr)?;
+        let opts = RiseTransOptions {
+            max_search_days: 2.0,
+            custom_horizon_alt_deg,
+            disc_mode: dm,
+            pressure_hpa,
+            temperature_c,
+        };
+        let engine = self.get_engine()?;
+        let res = py
+            .allow_threads(move || {
+                engine.rise_trans_in_range(bid, obs, t_start, t_end, &ev_list, opts)
+            })
+            .map_err(ephemeris_err_to_pyerr)?;
+        Ok(res.into_iter().map(PyRiseTransOccurrence::from).collect())
+    }
+
     /// Computes heliacal risings and settings via Bradley Schaefer's visibility model (`R6.3`).
-    #[pyo3(signature = (body, jd1, latitude_deg, longitude_deg, jd2=0.0, scale="UT1", altitude_m=0.0, extinction_k_v=0.20, observer_age_years=36.0, snellen_factor=1.0, snellen_ratio=None, pressure_hpa=1013.25, temperature_c=15.0, relative_humidity=0.50, max_search_days=400.0))]
+    #[pyo3(signature = (body, jd1, latitude_deg, longitude_deg, jd2=0.0, scale="UT1", altitude_m=0.0, extinction_k_v=0.20, observer_age_years=36.0, snellen_factor=1.0, snellen_ratio=None, pressure_hpa=1013.25, temperature_c=15.0, relative_humidity=0.50, max_search_days=400.0, events=None))]
     #[allow(clippy::too_many_arguments)]
     pub fn heliacal_phenomena(
         &self,
@@ -2926,16 +3013,24 @@ impl PyEngine {
         temperature_c: f64,
         relative_humidity: f64,
         max_search_days: f64,
+        events: Option<Vec<String>>,
     ) -> PyResult<PyHeliacalResult> {
         let bid = parse_body_id(body).map_err(ephemeris_err_to_pyerr)?;
         let obs = Observer::new(latitude_deg, longitude_deg, altitude_m)
             .map_err(ephemeris_err_to_pyerr)?;
         let t_in = parse_time_input(scale, jd1, jd2).map_err(ephemeris_err_to_pyerr)?;
+        let ev_filter: Option<Vec<HeliacalEvent>> = match events {
+            None => None,
+            Some(list) => Some(
+                list.iter()
+                    .map(|s| s.parse::<HeliacalEvent>())
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(ephemeris_err_to_pyerr)?,
+            ),
+        };
         let engine = self.get_engine()?;
-        let moment = engine
-            .at(t_in, Some(obs))
-            .map_err(ephemeris_err_to_pyerr)?;
-        let jd_ut1_start = moment.center().ut1.jd_f64();
+        let (ut1, _, _, _) = engine.time_table().resolve_scales(t_in, Some(obs));
+        let jd_ut1_start = ut1.jd_f64();
         let opts = HeliacalOptions {
             k_v: extinction_k_v,
             observer_age_years,
@@ -2946,7 +3041,15 @@ impl PyEngine {
             max_search_days,
         };
         let res = py
-            .allow_threads(move || engine.heliacal_phenomena(bid, jd_ut1_start, obs, opts))
+            .allow_threads(move || {
+                engine.heliacal_phenomena_with_events(
+                    bid,
+                    jd_ut1_start,
+                    obs,
+                    opts,
+                    ev_filter.as_deref(),
+                )
+            })
             .map_err(ephemeris_err_to_pyerr)?;
         Ok(PyHeliacalResult::from(res))
     }
@@ -6188,6 +6291,7 @@ pub fn lxephemeris(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PySiderealTimeInfo>()?;
     m.add_class::<PyEclNutInfo>()?;
     m.add_class::<PyStarMetadata>()?;
+    m.add_class::<PyRiseTransOccurrence>()?;
     m.add_class::<PyHeliacalResult>()?;
     m.add_class::<PyAyanamsaValue>()?;
     m.add_class::<PyHouseResult>()?;

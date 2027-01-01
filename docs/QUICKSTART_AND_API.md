@@ -276,11 +276,24 @@ sun_rise_jd = engine.rise_trans(
     pressure_hpa=1013.25,
 )
 
+# 3b. Range search: all Sun rises and sets across a 30-day window (chronological)
+sun_events = engine.rise_trans_in_range(
+    "Sun",
+    ["rise", "set"],
+    jd_ut,
+    jd_ut + 30.0,
+    latitude_deg=30.0444,
+    longitude_deg=31.2357,
+    scale="UT1",
+)
+print(f"Found {len(sun_events)} rise/set events; first={sun_events[0].event} @ {sun_events[0].jd_ut1:.6f}")
+
 # 4. Solar altitude for Traditional Sect (day/night chart & |alt| < 5° near_horizon flag)
 sun_hz = engine.calc_azalt("Sun", jd_ut, latitude_deg=30.0444, longitude_deg=31.2357, scale="UT1")
 print(f"Sun geometric alt={sun_hz.altitude_true_deg:.4f}°, apparent={sun_hz.altitude_apparent_deg:.4f}°, near_horizon={sun_hz.near_horizon}")
 
 # 5. Heliacal rising & setting by Bradley Schaefer's arcus visionis model (age 36, Snellen 1.0)
+#    Optional `events` filter computes only requested phenomena (e.g. ["heliacal_rise", "heliacal_set"]).
 hel = engine.heliacal_phenomena(
     "Sirius",
     jd_ut,
@@ -289,6 +302,7 @@ hel = engine.heliacal_phenomena(
     scale="UT1",
     observer_age_years=36.0,
     snellen_ratio=1.0,
+    events=["heliacal_rise", "heliacal_set"],
 )
 print("Sirius Heliacal Rise JD(UT1):", hel.heliacal_rise_jd_ut1, "Heliacal Set JD(UT1):", hel.heliacal_set_jd_ut1)
 ```

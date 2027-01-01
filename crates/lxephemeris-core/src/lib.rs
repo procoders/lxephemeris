@@ -52,9 +52,10 @@ pub use aspects::{
 pub use astrometry::{
     azalt, azalt_from_ecliptic, azalt_rev, calc_body_in_moment, calc_spk_body_in_moment,
     equatorial_to_horizontal_vector_au, eval_spk_target_vector_au, resolve_spk_target, rise_trans,
-    time_equation_days, AtmosphereParams, CalcResult, DiscMode, HorizontalCoords, RiseTransEvent,
-    RiseTransOptions, BM_EARTH, BM_JUPITER, BM_SATURN, BM_SUN, C_AU_DAY, C_KM_S,
-    LT_CONVERGENCE_DAYS, MAX_LT_ITER,
+    rise_trans_in_range, time_equation_days, AtmosphereParams, CalcResult, DiscMode,
+    HorizontalCoords, RiseTransEvent, RiseTransOccurrence, RiseTransOptions, BM_EARTH, BM_JUPITER,
+    BM_SATURN, BM_SUN, C_AU_DAY, C_KM_S, LT_CONVERGENCE_DAYS, MAX_LT_ITER,
+    RISE_TRANS_RANGE_ADVANCE_DAYS,
 };
 pub use ayanamsa::{
     epoch_model_anchor, eval_ayanamsa, eval_ayanamsa_in_moment, iae_general_precession_arcsec,
@@ -89,8 +90,8 @@ pub use frame::{
     Vec3, JD_IAU2006_MAX, JD_IAU2006_MIN,
 };
 pub use heliacal::{
-    estimate_visual_magnitude, heliacal_phenomena, schaefer_critical_arcus_visionis_deg,
-    HeliacalOptions, HeliacalResult,
+    estimate_visual_magnitude, heliacal_phenomena, heliacal_phenomena_with_events,
+    schaefer_critical_arcus_visionis_deg, HeliacalEvent, HeliacalOptions, HeliacalResult,
 };
 pub use houses::{
     asc1, calc_houses, compute_angles, gauquelin_sectors, house_of_lon, house_pos, houses_armc,

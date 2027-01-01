@@ -18,12 +18,13 @@ use lxephemeris_core::{
     map_zodiac_placement as core_map_zodiac_placement, revjul as core_revjul, AbMode,
     AspectPreset, AtmosphereParams, AyanamsaModel, AyanamsaValue, BodyId, CalcOptions, CalcResult,
     CalendarKind, DeclinationExtremumEvent, DeltaTInfo, DiscMode, EclNutInfo, EclipseOptions,
-    Engine, EngineConfig, EphemerisError, Equinox, HeliacalOptions, HeliacalResult, HipId,
-    HorizontalCoords, HouseContext, HouseOptions, HouseSystem, HousesResult, HypotheticalId,
+    Engine, EngineConfig, EphemerisError, Equinox, HeliacalEvent, HeliacalOptions, HeliacalResult,
+    HipId, HorizontalCoords, HouseContext, HouseOptions, HouseSystem, HousesResult, HypotheticalId,
     LongitudeCrossingEvent, LunarEclipseInfo, LunarOccultationInfo, LunarPhaseEvent,
     LunarPhaseSummary, LunarPointId, MpcNumber, NodesApsidesResult, NutationMode, Observer, Origin,
     ParanEvent, ParanOptions, PhenomenaResult, Plane, PlanetId, PolarPolicy, RiseTransEvent,
-    RiseTransOptions, SeasonsOfYear, ShadowEnlargementRule, SiderealTimeInfo, SolarEclipseInfo,
+    RiseTransOccurrence, RiseTransOptions, SeasonsOfYear, ShadowEnlargementRule, SiderealTimeInfo,
+    SolarEclipseInfo,
     SolarTermEvent, SplitJd, StarMetadata, StationEvent, TimeInput, Zodiac, MINOR_BODIES_68,
 };
 #[cfg(feature = "swe-compat")]
@@ -634,6 +635,23 @@ impl From<StarMetadata> for JsStarMetadata {
             plx_mas: s.plx_mas,
             rv_kms: s.rv_kms,
             rv_missing: s.rv_missing,
+        }
+    }
+}
+
+/// Single horizon or meridian crossing returned by `riseTransInRange`.
+#[cfg_attr(feature = "napi-addon", napi(object))]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JsRiseTransOccurrence {
+    pub event: String,
+    pub jd_ut1: f64,
+}
+
+impl From<RiseTransOccurrence> for JsRiseTransOccurrence {
+    fn from(o: RiseTransOccurrence) -> Self {
+        Self {
+            event: o.event.as_str().to_owned(),
+            jd_ut1: o.jd_ut1,
         }
     }
 }
@@ -2022,8 +2040,8 @@ impl JsEngine {
         let t_in = parse_time_input(scale.as_deref().unwrap_or("UT1"), jd)
             .map_err(|e| format_js_error(&e))?;
         let eng = self.engine();
-        let moment = eng.at(t_in, Some(obs)).map_err(|e| format_js_error(&e))?;
-        let jd_ut1_start = moment.center().ut1.jd_f64();
+        let (ut1, _, _, _) = eng.time_table().resolve_scales(t_in, Some(obs));
+        let jd_ut1_start = ut1.jd_f64();
         let ev = match event.trim().to_ascii_lowercase().as_str() {
             "rise" => RiseTransEvent::Rise,
             "set" => RiseTransEvent::Set,
@@ -2049,6 +2067,53 @@ impl JsEngine {
             .map_err(|e| format_js_error(&e))
     }
 
+    /// Searches for all rise, set, or meridian transit occurrences (`JD_UT1`) within
+    /// `[start_jd, end_jd]`, sorted chronologically.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rise_trans_in_range_core(
+        &self,
+        body: &str,
+        events: &[String],
+        start_jd: JsSplitJd,
+        end_jd: JsSplitJd,
+        observer: JsObserver,
+        scale: Option<String>,
+        custom_horizon_alt_deg: Option<f64>,
+        disc_mode: Option<String>,
+        pressure_hpa: Option<f64>,
+        temperature_c: Option<f64>,
+    ) -> Result<Vec<JsRiseTransOccurrence>, String> {
+        let bid = parse_body_id(body).map_err(|e| format_js_error(&e))?;
+        let obs = Observer::new(
+            observer.latitude_deg,
+            observer.longitude_deg,
+            observer.altitude_m.unwrap_or(0.0),
+        )
+        .map_err(|e| format_js_error(&e))?;
+        let sc = scale.as_deref().unwrap_or("UT1");
+        let t_start = parse_time_input(sc, start_jd).map_err(|e| format_js_error(&e))?;
+        let t_end = parse_time_input(sc, end_jd).map_err(|e| format_js_error(&e))?;
+        let ev_list: Vec<RiseTransEvent> = events
+            .iter()
+            .map(|e| e.parse::<RiseTransEvent>())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format_js_error(&e))?;
+        let dm = parse_disc_mode(disc_mode.as_deref().unwrap_or("upper_limb"))
+            .map_err(|e| format_js_error(&e))?;
+        let opts = RiseTransOptions {
+            max_search_days: 2.0,
+            custom_horizon_alt_deg,
+            disc_mode: dm,
+            pressure_hpa: pressure_hpa.unwrap_or(1013.25),
+            temperature_c: temperature_c.unwrap_or(15.0),
+        };
+        let list = self
+            .engine()
+            .rise_trans_in_range(bid, obs, t_start, t_end, &ev_list, opts)
+            .map_err(|e| format_js_error(&e))?;
+        Ok(list.into_iter().map(JsRiseTransOccurrence::from).collect())
+    }
+
     /// Computes heliacal risings and settings via Bradley Schaefer's visibility model (`R6.3`).
     #[allow(clippy::too_many_arguments)]
     pub fn heliacal_phenomena_core(
@@ -2065,6 +2130,7 @@ impl JsEngine {
         max_search_days: Option<f64>,
         observer_age_years: Option<f64>,
         snellen_ratio: Option<f64>,
+        events: Option<Vec<String>>,
     ) -> Result<JsHeliacalResult, String> {
         let bid = parse_body_id(body).map_err(|e| format_js_error(&e))?;
         let obs = Observer::new(
@@ -2075,9 +2141,18 @@ impl JsEngine {
         .map_err(|e| format_js_error(&e))?;
         let t_in = parse_time_input(scale.as_deref().unwrap_or("UT1"), jd)
             .map_err(|e| format_js_error(&e))?;
+        let ev_filter: Option<Vec<HeliacalEvent>> = match events {
+            None => None,
+            Some(list) => Some(
+                list.iter()
+                    .map(|s| s.parse::<HeliacalEvent>())
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| format_js_error(&e))?,
+            ),
+        };
         let eng = self.engine();
-        let moment = eng.at(t_in, Some(obs)).map_err(|e| format_js_error(&e))?;
-        let jd_ut1_start = moment.center().ut1.jd_f64();
+        let (ut1, _, _, _) = eng.time_table().resolve_scales(t_in, Some(obs));
+        let jd_ut1_start = ut1.jd_f64();
         let opts = HeliacalOptions {
             k_v: extinction_k_v.unwrap_or(0.20),
             observer_age_years: observer_age_years.unwrap_or(36.0),
@@ -2089,7 +2164,7 @@ impl JsEngine {
         };
         let res = self
             .engine()
-            .heliacal_phenomena(bid, jd_ut1_start, obs, opts)
+            .heliacal_phenomena_with_events(bid, jd_ut1_start, obs, opts, ev_filter.as_deref())
             .map_err(|e| format_js_error(&e))?;
         Ok(JsHeliacalResult::from(res))
     }
@@ -3564,6 +3639,36 @@ impl JsEngine {
 
     #[napi]
     #[allow(clippy::too_many_arguments)]
+    pub fn rise_trans_in_range(
+        &self,
+        body: String,
+        events: Vec<String>,
+        start_jd: JsSplitJd,
+        end_jd: JsSplitJd,
+        observer: JsObserver,
+        scale: Option<String>,
+        custom_horizon_alt_deg: Option<f64>,
+        disc_mode: Option<String>,
+        pressure_hpa: Option<f64>,
+        temperature_c: Option<f64>,
+    ) -> napi::Result<Vec<JsRiseTransOccurrence>> {
+        self.rise_trans_in_range_core(
+            &body,
+            &events,
+            start_jd,
+            end_jd,
+            observer,
+            scale,
+            custom_horizon_alt_deg,
+            disc_mode,
+            pressure_hpa,
+            temperature_c,
+        )
+        .map_err(napi::Error::from_reason)
+    }
+
+    #[napi]
+    #[allow(clippy::too_many_arguments)]
     pub fn heliacal_phenomena(
         &self,
         body: String,
@@ -3578,6 +3683,7 @@ impl JsEngine {
         max_search_days: Option<f64>,
         observer_age_years: Option<f64>,
         snellen_ratio: Option<f64>,
+        events: Option<Vec<String>>,
     ) -> napi::Result<JsHeliacalResult> {
         self.heliacal_phenomena_core(
             &body,
@@ -3592,6 +3698,7 @@ impl JsEngine {
             max_search_days,
             observer_age_years,
             snellen_ratio,
+            events,
         )
         .map_err(napi::Error::from_reason)
     }

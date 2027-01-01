@@ -321,6 +321,52 @@ impl FrameTransform {
         Self::at_tt_with_nutation(tt, dpsi_rad, deps_rad)
     }
 
+    /// Computes frame rotation matrices (`r_bp`, `r_bpn`, `r_ecl_mean`, `r_ecl_true`, `r_ecl_j2000`)
+    /// at epoch `tt` without computing the velocity-only derivative matrix `r_bpn_dot` (set to zero).
+    ///
+    /// Every position matrix and nutation/obliquity angle is bit-for-bit identical to [`Self::at_tt`].
+    #[must_use]
+    pub(crate) fn at_tt_position_only(tt: Tt) -> Self {
+        let (dpsi_rad, deps_rad) = nut00a(tt.0.jd1, tt.0.jd2);
+        let jd1 = tt.0.jd1;
+        let jd2 = tt.0.jd2;
+        let jd_tt = tt.jd_f64();
+
+        let (eps0_rad, r_bp) = if is_within_iau2006_domain(jd_tt) {
+            let eps0 = obl06(jd1, jd2);
+            let (_, _, rbp) = bp06(jd1, jd2);
+            (eps0, rbp)
+        } else {
+            let epj = 2000.0 + (jd_tt - JD_J2000) / 365.25;
+            let rbp = ltpb(epj);
+            let eq_pole = [rbp[2][0], rbp[2][1], rbp[2][2]];
+            let ecl_pole = ltpecl(epj);
+            let cos_eps = vec_dot(&eq_pole, &ecl_pole).clamp(-1.0, 1.0);
+            (cos_eps.acos(), rbp)
+        };
+
+        let true_eps_rad = eps0_rad + deps_rad;
+        let r_nut = numat(eps0_rad, dpsi_rad, deps_rad);
+        let r_bpn = mat_mul(&r_nut, &r_bp);
+        let r_ecl_mean = mat_mul(&rot_x(eps0_rad), &r_bp);
+        let r_ecl_true = mat_mul(&rot_x(true_eps_rad), &r_bpn);
+        let r_ecl_j2000 = r_ecl_j2000_const();
+
+        Self {
+            tt,
+            eps0_rad,
+            dpsi_rad,
+            deps_rad,
+            true_eps_rad,
+            r_bp,
+            r_bpn,
+            r_bpn_dot: [[0.0; 3]; 3],
+            r_ecl_mean,
+            r_ecl_true,
+            r_ecl_j2000,
+        }
+    }
+
     /// Computes all frame rotation matrices at epoch `tt` using pre-evaluated `(dpsi_rad, deps_rad)`.
     #[must_use]
     pub fn at_tt_with_nutation(tt: Tt, dpsi_rad: f64, deps_rad: f64) -> Self {

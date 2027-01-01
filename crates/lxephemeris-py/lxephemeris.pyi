@@ -1,6 +1,6 @@
 """PEP 484 Type Stubs for `lxephemeris` (`PyO3` extension module)."""
 
-from typing import Literal, Optional, TypedDict, Union
+from typing import Literal, Optional, Sequence, TypedDict, Union
 
 # Typed Exception Hierarchy (R10.2)
 class LxEphemerisError(Exception): ...
@@ -516,6 +516,14 @@ class StarMetadata:
     def rv_kms(self) -> float: ...
     @property
     def rv_missing(self) -> bool: ...
+    def to_dict(self) -> AttrDict: ...
+    def to_json(self) -> str: ...
+
+class RiseTransOccurrence:
+    @property
+    def event(self) -> str: ...
+    @property
+    def jd_ut1(self) -> float: ...
     def to_dict(self) -> AttrDict: ...
     def to_json(self) -> str: ...
 
@@ -1162,6 +1170,21 @@ class Engine:
         pressure_hpa: float = 1013.25,
         temperature_c: float = 15.0,
     ) -> Optional[float]: ...
+    def rise_trans_in_range(
+        self,
+        body: str,
+        events: Sequence[str],
+        start_jd: float,
+        end_jd: float,
+        latitude_deg: float,
+        longitude_deg: float,
+        scale: str = "UT1",
+        altitude_m: float = 0.0,
+        custom_horizon_alt_deg: Optional[float] = None,
+        disc_mode: str = "upper_limb",
+        pressure_hpa: float = 1013.25,
+        temperature_c: float = 15.0,
+    ) -> list[RiseTransOccurrence]: ...
     def heliacal_phenomena(
         self,
         body: str,
@@ -1172,13 +1195,14 @@ class Engine:
         scale: str = "UT1",
         altitude_m: float = 0.0,
         extinction_k_v: float = 0.20,
-        snellen_factor: float = 1.0,
         observer_age_years: float = 36.0,
+        snellen_factor: float = 1.0,
         snellen_ratio: Optional[float] = None,
         pressure_hpa: float = 1013.25,
         temperature_c: float = 15.0,
         relative_humidity: float = 0.50,
         max_search_days: float = 400.0,
+        events: Optional[Sequence[str]] = None,
     ) -> HeliacalResult: ...
     def next_solar_eclipse(
         self,

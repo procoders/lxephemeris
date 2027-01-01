@@ -71,6 +71,19 @@ impl EpochContext {
         Self::new_inner(spk, time_table, input, observer, None, None)
     }
 
+    /// Builds an [`EpochContext`] at `input` for `observer` for position-only horizon evaluations
+    /// (`include_speed == false`), skipping the unused `r_bpn_dot` matrix derivative and optionally
+    /// skipping Jupiter (`5`) and Saturn (`6`) SPK lookups when `skip_giants == true`.
+    pub(crate) fn new_for_horizon(
+        spk: &dyn SpkSource,
+        time_table: &TimeTable,
+        input: TimeInput,
+        observer: Option<Observer>,
+        skip_giants: bool,
+    ) -> Result<Self, EphemerisError> {
+        Self::new_inner_opts(spk, time_table, input, observer, None, None, skip_giants, true)
+    }
+
     /// Builds an [`EpochContext`] reusing pre-evaluated `(dpsi_rad, deps_rad)` and `(sun, jup, sat)` states when available.
     pub fn new_inner(
         spk: &dyn SpkSource,
@@ -80,9 +93,33 @@ impl EpochContext {
         cached_nutation: Option<(f64, f64)>,
         cached_sun_giants: Option<(SpkState, SpkState, SpkState)>,
     ) -> Result<Self, EphemerisError> {
+        Self::new_inner_opts(
+            spk,
+            time_table,
+            input,
+            observer,
+            cached_nutation,
+            cached_sun_giants,
+            false,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_inner_opts(
+        spk: &dyn SpkSource,
+        time_table: &TimeTable,
+        input: TimeInput,
+        observer: Option<Observer>,
+        cached_nutation: Option<(f64, f64)>,
+        cached_sun_giants: Option<(SpkState, SpkState, SpkState)>,
+        skip_giants: bool,
+        position_only: bool,
+    ) -> Result<Self, EphemerisError> {
         let (ut1, tt, tdb, delta_t_info) = time_table.resolve_scales(input, observer);
         let frame = match cached_nutation {
             Some((dpsi, deps)) => FrameTransform::at_tt_with_nutation(tt, dpsi, deps),
+            None if position_only => FrameTransform::at_tt_position_only(tt),
             None => FrameTransform::at_tt(tt),
         };
         let era_rad = earth_rotation_angle_rad(ut1);
@@ -93,6 +130,21 @@ impl EpochContext {
         let earth_bary_km = spk.state_icrf_km_split(399, 0, tdb_split.jd1, tdb_split.jd2)?;
         let (sun_bary_km, jup_bary_km, sat_bary_km) = match cached_sun_giants {
             Some(triple) => triple,
+            None if skip_giants => (
+                spk.state_icrf_km_split(10, 0, tdb_split.jd1, tdb_split.jd2)?,
+                SpkState {
+                    pos_km: [0.0; 3],
+                    vel_km_s: [0.0; 3],
+                    target_id: 5,
+                    observer_id: 0,
+                },
+                SpkState {
+                    pos_km: [0.0; 3],
+                    vel_km_s: [0.0; 3],
+                    target_id: 6,
+                    observer_id: 0,
+                },
+            ),
             None => (
                 spk.state_icrf_km_split(10, 0, tdb_split.jd1, tdb_split.jd2)?,
                 spk.state_icrf_km_split(5, 0, tdb_split.jd1, tdb_split.jd2)?,
@@ -193,6 +245,29 @@ impl<'a> Moment<'a> {
         observer: Option<Observer>,
     ) -> Result<Self, EphemerisError> {
         let center = EpochContext::new(spk, time_table, input, observer)?;
+        Ok(Self {
+            spk,
+            time_table,
+            center,
+            nutation_rate: OnceLock::new(),
+            precession_rate: OnceLock::new(),
+            ayanamsa_cache: OnceLock::new(),
+            moon_stencil: OnceLock::new(),
+            planet_stencil: OnceLock::new(),
+        })
+    }
+
+    /// Creates a [`Moment`] for position-only horizon evaluations (`include_speed == false`),
+    /// skipping the unused `r_bpn_dot` matrix derivative and optionally skipping Jupiter (`5`) and
+    /// Saturn (`6`) SPK lookups when `skip_giants == true`.
+    pub(crate) fn new_for_horizon(
+        spk: &'a dyn SpkSource,
+        time_table: &'a TimeTable,
+        input: TimeInput,
+        observer: Option<Observer>,
+        skip_giants: bool,
+    ) -> Result<Self, EphemerisError> {
+        let center = EpochContext::new_for_horizon(spk, time_table, input, observer, skip_giants)?;
         Ok(Self {
             spk,
             time_table,

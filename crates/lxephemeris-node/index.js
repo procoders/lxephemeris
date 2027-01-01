@@ -244,6 +244,7 @@ wrapSplitJdArrayArg('housesBatch', 0);
 // Two SplitJd methods
 wrapTwoSplitJdArgs('lunarOccultationsInRange', 1, 2);
 wrapTwoSplitJdArgs('localLunarOccultationsInRange', 2, 3);
+wrapTwoSplitJdArgs('riseTransInRange', 2, 3);
 
 // Scalar JD methods (accept number | Date | string | JsSplitJd)
 for (const m of ['humanDesignEpoch', 'lunarPhaseSummary', 'findParans', 'calcChartAspects', 'calcDeclinationAspects', 'panchanga', 'vimshottariDasha', 'chartSect', 'planetaryHours', 'calcLots', 'chartSnapshot']) {

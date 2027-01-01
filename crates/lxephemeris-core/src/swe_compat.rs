@@ -12,7 +12,7 @@ use crate::eclipses::{EclipseOptions, LunarEclipseKind, SolarEclipseKind};
 use crate::engine::Engine;
 use crate::error::EphemerisError;
 use crate::events::body_display_name;
-use crate::heliacal::HeliacalOptions;
+use crate::heliacal::{spk_covers_heliacal_span, HeliacalEvent, HeliacalOptions};
 use crate::houses::{
     asc1, lot_of_fortune_lon, whole_signs_from, HouseContext, HouseOptions,
 };
@@ -2514,26 +2514,86 @@ impl SweAdapter {
                 ),
             });
         }
+        let req_event_opt = match event_type {
+            SE_HELIACAL_RISING => Some(HeliacalEvent::HeliacalRise),
+            SE_HELIACAL_SETTING => Some(HeliacalEvent::HeliacalSet),
+            SE_EVENING_FIRST => Some(HeliacalEvent::EveningRise),
+            SE_MORNING_LAST => Some(HeliacalEvent::MorningSet),
+            _ => None,
+        };
         let flags_u32 = helflag as u32;
         let use_moshier = (flags_u32 & SEFLG_MOSEPH != 0) || self.engine.is_moshier_mode();
-        let (hel, used_moshier) = if use_moshier {
-            (
+        let (hel, used_moshier, used_filtered) = if use_moshier {
+            let can_filter = req_event_opt.is_some()
+                && spk_covers_heliacal_span(
+                    self.engine.moshier_spk(),
+                    self.engine.time_table(),
+                    body,
+                    jd_ut_start,
+                    hel_opts.max_search_days,
+                );
+            let h = if can_filter {
+                let ev = req_event_opt.expect("checked is_some");
+                self.engine.heliacal_phenomena_with_events_moshier(
+                    body,
+                    jd_ut_start,
+                    obs,
+                    hel_opts,
+                    Some(&[ev]),
+                )?
+            } else {
                 self.engine
-                    .heliacal_phenomena_moshier(body, jd_ut_start, obs, hel_opts)?,
-                true,
-            )
+                    .heliacal_phenomena_moshier(body, jd_ut_start, obs, hel_opts)?
+            };
+            (h, true, can_filter)
         } else {
-            match self
-                .engine
-                .heliacal_phenomena(body, jd_ut_start, obs, hel_opts)
-            {
-                Ok(h) => (h, false),
+            let can_filter_spk = req_event_opt.is_some()
+                && spk_covers_heliacal_span(
+                    self.engine.spk(),
+                    self.engine.time_table(),
+                    body,
+                    jd_ut_start,
+                    hel_opts.max_search_days,
+                );
+            let spk_attempt = if can_filter_spk {
+                let ev = req_event_opt.expect("checked is_some");
+                self.engine.heliacal_phenomena_with_events(
+                    body,
+                    jd_ut_start,
+                    obs,
+                    hel_opts,
+                    Some(&[ev]),
+                )
+            } else {
+                self.engine
+                    .heliacal_phenomena(body, jd_ut_start, obs, hel_opts)
+            };
+            match spk_attempt {
+                Ok(h) => (h, false, can_filter_spk),
                 Err(orig_err @ EphemerisError::OutOfCoverage { .. }) => {
-                    match self
-                        .engine
-                        .heliacal_phenomena_moshier(body, jd_ut_start, obs, hel_opts)
-                    {
-                        Ok(h) => (h, true),
+                    let can_filter_moshier = req_event_opt.is_some()
+                        && spk_covers_heliacal_span(
+                            self.engine.moshier_spk(),
+                            self.engine.time_table(),
+                            body,
+                            jd_ut_start,
+                            hel_opts.max_search_days,
+                        );
+                    let moshier_res = if can_filter_moshier {
+                        let ev = req_event_opt.expect("checked is_some");
+                        self.engine.heliacal_phenomena_with_events_moshier(
+                            body,
+                            jd_ut_start,
+                            obs,
+                            hel_opts,
+                            Some(&[ev]),
+                        )
+                    } else {
+                        self.engine
+                            .heliacal_phenomena_moshier(body, jd_ut_start, obs, hel_opts)
+                    };
+                    match moshier_res {
+                        Ok(h) => (h, true, can_filter_moshier),
                         Err(_) => return Err(orig_err),
                     }
                 }
@@ -2559,8 +2619,7 @@ impl SweAdapter {
         // Physical twilight visibility window [t_start, t_opt, t_end] bounded by object horizon crossing
         // `jd_ev` and the actual topocentric sunrise/sunset on that date.
         let is_morning = event_type == SE_HELIACAL_RISING || event_type == SE_MORNING_LAST;
-        let fallback_dt = (hel.arcus_visionis_deg * 0.5 / 360.0).clamp(0.004, 0.025);
-        let dt_twilight = if is_morning {
+        let sun_twilight_dt = if is_morning {
             self.rise_trans(
                 jd_ev - 0.1,
                 SE_SUN,
@@ -2574,7 +2633,7 @@ impl SweAdapter {
             .ok()
             .flatten()
             .filter(|&t_sr| t_sr > jd_ev && t_sr - jd_ev < 0.25)
-            .map_or(fallback_dt, |t_sr| (0.65 * (t_sr - jd_ev)).max(0.002))
+            .map(|t_sr| (0.65 * (t_sr - jd_ev)).max(0.002))
         } else {
             self.rise_trans(
                 jd_ev - 0.25,
@@ -2589,7 +2648,47 @@ impl SweAdapter {
             .ok()
             .flatten()
             .filter(|&t_ss| t_ss < jd_ev && jd_ev - t_ss < 0.25)
-            .map_or(fallback_dt, |t_ss| (0.65 * (jd_ev - t_ss)).max(0.002))
+            .map(|t_ss| (0.65 * (jd_ev - t_ss)).max(0.002))
+        };
+        let dt_twilight = if let Some(dt) = sun_twilight_dt {
+            dt
+        } else {
+            // Preserve bit-exact `arcus_visionis_deg` fallback when sunrise/sunset lookup does not
+            // yield a twilight window inside `(0, 0.25)` days.
+            let av_deg = if !used_filtered
+                || (body != BodyId::Planet(PlanetId::Moon) && event_type == SE_HELIACAL_RISING)
+            {
+                hel.arcus_visionis_deg
+            } else if body == BodyId::Planet(PlanetId::Moon) {
+                let full = if used_moshier {
+                    self.engine
+                        .heliacal_phenomena_moshier(body, jd_ut_start, obs, hel_opts)
+                } else {
+                    self.engine
+                        .heliacal_phenomena(body, jd_ut_start, obs, hel_opts)
+                };
+                full.map_or(hel.arcus_visionis_deg, |h| h.arcus_visionis_deg)
+            } else {
+                let rise_only = if used_moshier {
+                    self.engine.heliacal_phenomena_with_events_moshier(
+                        body,
+                        jd_ut_start,
+                        obs,
+                        hel_opts,
+                        Some(&[HeliacalEvent::HeliacalRise]),
+                    )
+                } else {
+                    self.engine.heliacal_phenomena_with_events(
+                        body,
+                        jd_ut_start,
+                        obs,
+                        hel_opts,
+                        Some(&[HeliacalEvent::HeliacalRise]),
+                    )
+                };
+                rise_only.map_or(hel.arcus_visionis_deg, |h| h.arcus_visionis_deg)
+            };
+            (av_deg * 0.5 / 360.0).clamp(0.004, 0.025)
         };
         let dret = if is_morning {
             [jd_ev, jd_ev + 0.5 * dt_twilight, jd_ev + dt_twilight]

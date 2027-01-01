@@ -657,5 +657,46 @@ assert.equal(
 const narrowL = addon.housesArmc(340.82, 23.44, 69.65, "L", "strict", 0.0, 0.0, false);
 assert.equal(addon.houseOfLon(narrowL.cuspsDeg[1] - 0.009, narrowL.cuspsDeg, 0.01), 2);
 
+// 12.9 Heliacal event filtering & riseTransInRange
+const jdHel2025 = addon.julday(2025, 1, 1, 0.0, "gregorian");
+const obsLondon = { latitudeDeg: 51.5, longitudeDeg: -0.1, altitudeM: 0.0 };
+const helFull = engineSpk.heliacalPhenomena("Sirius", jdHel2025, obsLondon, "UT1", null, null, null, null, null, 400.0);
+const helRiseOnly = engineSpk.heliacalPhenomena(
+  "Sirius", jdHel2025, obsLondon, "UT1", null, null, null, null, null, 400.0, null, null, ["heliacal_rise"]
+);
+const helSetOnly = engineSpk.heliacalPhenomena(
+  "Sirius", jdHel2025, obsLondon, "UT1", null, null, null, null, null, 400.0, null, null, ["heliacal_set"]
+);
+assert.equal(helRiseOnly.heliacalRiseJdUt1, helFull.heliacalRiseJdUt1);
+assert.equal(helRiseOnly.heliacalSetJdUt1, undefined);
+assert.equal(helRiseOnly.morningSetJdUt1, undefined);
+assert.equal(helRiseOnly.eveningRiseJdUt1, undefined);
+assert.equal(helSetOnly.heliacalSetJdUt1, helFull.heliacalSetJdUt1);
+assert.equal(helSetOnly.heliacalRiseJdUt1, undefined);
+
+const rtRange = engineSpk.riseTransInRange(
+  "Sun",
+  ["rise", "set", "upper_transit"],
+  jdHel2025,
+  jdHel2025 + 5.0,
+  obsLondon
+);
+assert.equal(rtRange.length, 15);
+for (let i = 1; i < rtRange.length; i++) {
+  assert.ok(rtRange[i - 1].jdUt1 <= rtRange[i].jdUt1);
+}
+for (const ev of ["rise", "set", "upper_transit"]) {
+  const stream = rtRange.filter((o) => o.event === ev).map((o) => o.jdUt1);
+  let cursor = jdHel2025;
+  const expected = [];
+  while (cursor < jdHel2025 + 5.0) {
+    const t = engineSpk.riseTrans("Sun", ev, cursor, obsLondon, "UT1", null, Math.max(jdHel2025 + 5.0 - cursor, 0.01));
+    if (t === null || t > jdHel2025 + 5.0) break;
+    expected.push(t);
+    cursor = t + 1.0 / 12.0;
+  }
+  assert.deepEqual(stream, expected);
+}
+
 const tTotal = (performance.now() - tStart).toFixed(1);
 console.log(`\nAll Wave B, C, F & H Node.js SDK tests PASSED in ${tTotal} ms!`);

@@ -208,6 +208,11 @@ export interface JsStarMetadata {
   rvMissing: boolean;
 }
 
+export interface JsRiseTransOccurrence {
+  event: 'rise' | 'set' | 'upper_transit' | 'lower_transit' | (string & {});
+  jdUt1: number;
+}
+
 export interface JsHeliacalResult {
   targetName: string;
   visualMagnitude: number;
@@ -970,6 +975,18 @@ export declare class JsEngine {
     pressureHpa?: number | undefined | null,
     temperatureC?: number | undefined | null
   ): number | null;
+  riseTransInRange(
+    body: BodyName,
+    events: Array<'rise' | 'set' | 'upper_transit' | 'lower_transit' | (string & {})>,
+    startJd: TimeLike,
+    endJd: TimeLike,
+    observer: JsObserver,
+    scale?: TimeScale | undefined | null,
+    customHorizonAltDeg?: number | undefined | null,
+    discMode?: string | undefined | null,
+    pressureHpa?: number | undefined | null,
+    temperatureC?: number | undefined | null
+  ): Array<JsRiseTransOccurrence>;
   heliacalPhenomena(
     body: BodyName,
     jd: TimeLike,
@@ -982,7 +999,8 @@ export declare class JsEngine {
     relativeHumidity?: number | undefined | null,
     maxSearchDays?: number | undefined | null,
     observerAgeYears?: number | undefined | null,
-    snellenRatio?: number | undefined | null
+    snellenRatio?: number | undefined | null,
+    events?: Array<'heliacal_rise' | 'morning_set' | 'evening_rise' | 'heliacal_set' | (string & {})> | undefined | null
   ): JsHeliacalResult;
   nextSolarEclipse(
     jd: TimeLike,
